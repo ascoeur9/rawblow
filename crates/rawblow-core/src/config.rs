@@ -179,6 +179,11 @@ pub struct AiCullConfig {
     pub use_tilt: bool,
     /// CLIP-IQA 미적 점수 사용 여부. 모델 미다운로드 시 채점에서 자동 건너뜀.
     pub use_aesthetic: bool,
+    pub use_personalize: bool,
+    pub personalize_taste_weight: f32,
+    pub personalize_half_life_days: u32,
+    pub personalize_genre_split: bool,
+    pub personalize_min: f32,
     /// 초점을 AF 측거점 영역에서만 측정(합초점 기준). off면 전체 프레임.
     pub use_af_focus: bool,
     pub focus_thresh: f32,
@@ -279,6 +284,11 @@ impl Default for AiCullConfig {
             use_exposure: d.use_exposure,
             use_tilt: d.use_tilt,
             use_aesthetic: false,
+            use_personalize: false,
+            personalize_taste_weight: 0.7,
+            personalize_half_life_days: 180,
+            personalize_genre_split: true,
+            personalize_min: 0.55,
             use_af_focus: true,
             focus_thresh: d.focus_thresh,
             exposure_min: d.exposure_min,
@@ -328,13 +338,46 @@ impl Default for AiCullConfig {
 }
 
 impl AiCullConfig {
+    pub fn personalize_backbone(&self) -> crate::personalize::BackboneId {
+        self.backbone.into()
+    }
+
+    pub fn personalize_fusion_config(&self) -> crate::personalize::FusionConfig {
+        let alpha = if self.personalize_taste_weight.is_finite() {
+            self.personalize_taste_weight.clamp(0.0, 1.0)
+        } else {
+            0.7
+        };
+        crate::personalize::FusionConfig {
+            taste_weight: alpha,
+            tech_weight: (1.0 - alpha).max(0.0),
+            require_face: self.use_face,
+            sharp_ai_min: self.use_sharp_ai.then_some(self.sharp_min),
+            require_object_match: self.use_object,
+            ..Default::default()
+        }
+    }
+
+    pub fn personalize_train_config(&self) -> crate::personalize::TrainConfig {
+        crate::personalize::TrainConfig {
+            weights: crate::personalize::WeightConfig {
+                half_life_days: (self.personalize_half_life_days > 0).then_some(self.personalize_half_life_days as f64),
+                burst_gap_secs: i64::from(self.burst_gap_secs),
+                dedup_hamming: self.dedup_hamming,
+                ..Default::default()
+            },
+            enable_genre_split: self.personalize_genre_split,
+            ..Default::default()
+        }
+    }
+
     /// 코어 채점 기준으로 변환.
     pub fn criteria(&self) -> crate::quality::CullCriteria {
         crate::quality::CullCriteria {
             use_focus: self.use_focus,
             use_exposure: self.use_exposure,
             use_tilt: self.use_tilt,
-            use_aesthetic: self.use_aesthetic,
+            use_aesthetic: self.use_aesthetic && !self.use_personalize,
             focus_thresh: self.focus_thresh,
             exposure_min: self.exposure_min,
             tilt_max_deg: self.tilt_max_deg,
@@ -348,6 +391,7 @@ impl AiCullConfig {
             || self.use_exposure
             || self.use_tilt
             || self.use_aesthetic
+            || self.use_personalize
             || self.filter_orientation != OrientationFilter::Any
             || self.use_iso_max
             || self.use_focal_range
@@ -923,6 +967,40 @@ fn save_to(path: &Path, config: &Config) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_ai_cull_personalization_defaults() {
+        let c: super::AiCullConfig = serde_json::from_str("{}").unwrap();
+        assert!(!c.use_personalize);
+        assert!(c.personalize_genre_split);
+        assert_eq!(c.personalize_taste_weight, 0.7);
+        assert_eq!(c.personalize_half_life_days, 180);
+        assert_eq!(c.personalize_min, 0.55);
+    }
+
+    #[test]
+    fn personalization_maps_training_weights_and_gates() {
+        let mut c = super::AiCullConfig {
+            use_focus: false, use_tilt: false, use_exposure: false, use_personalize: true,
+            personalize_half_life_days: 0, personalize_genre_split: false,
+            burst_gap_secs: 9, dedup_hamming: 3, ..Default::default()
+        };
+        assert!(c.any_enabled());
+        let t = c.personalize_train_config();
+        assert_eq!(t.weights.half_life_days, None);
+        assert_eq!((t.weights.burst_gap_secs, t.weights.dedup_hamming), (9, 3));
+        assert!(!t.enable_genre_split);
+        c.use_face = true;
+        c.use_object = true;
+        c.use_sharp_ai = true;
+        c.personalize_taste_weight = 1.5;
+        let f = c.personalize_fusion_config();
+        assert_eq!((f.taste_weight, f.tech_weight), (1.0, 0.0));
+        assert!(f.use_hard_tech_gates && f.require_face && f.require_object_match && !f.require_eyes_open);
+        assert_eq!(f.sharp_ai_min, Some(c.sharp_min));
+        c.personalize_taste_weight = f32::NAN;
+        assert_eq!(c.personalize_fusion_config().taste_weight, 0.7);
+    }
+
     use super::*;
 
     #[test]

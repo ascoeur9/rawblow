@@ -2,6 +2,308 @@
 //! 확인 모달·모델 다운로드·컬링 캐시·메타 수집. app.rs에서 순수 이동 — 동작 변경 없음.
 
 use super::*;
+use rawblow_core::personalize::{
+    self, BackboneId, ColdStartPrior, EmbeddingCache, FolderPhotoRef, HeadStage, LabelVault, SignalKind,
+    SignalPolarity, TasteModel, TrainConfig, VaultEntry,
+};
+
+pub(super) fn embed_model_path(backbone: &BackboneId) -> Option<PathBuf> {
+    let filename = backbone.embed_onnx_filename()?;
+    let models = config::config_dir().join("models");
+    let int8 = models.join(filename);
+    let fp32 = models.join(filename.replace(".int8.onnx", ".onnx"));
+    Some(if !int8.is_file() && fp32.is_file() { fp32 } else { int8 })
+}
+
+pub(super) fn embed_model_existing_path(backbone: &BackboneId) -> Option<PathBuf> {
+    embed_model_path(backbone).filter(|path| path.is_file())
+}
+
+pub(super) fn coldstart_prior_path(backbone: &BackboneId) -> Option<PathBuf> {
+    Some(config::config_dir().join("models").join(backbone.coldstart_filename()?))
+}
+
+fn load_prior(backbone: &BackboneId) -> Option<ColdStartPrior> {
+    ColdStartPrior::load(&coldstart_prior_path(backbone)?).ok().filter(|p| &p.backbone == backbone)
+}
+
+pub(super) struct TasteSummary {
+    backbone: BackboneId,
+    embed_model_ready: bool,
+    has_coldstart: bool,
+    vault_pos: usize,
+    vault_neg: usize,
+    stage: Option<HeadStage>,
+    has_portrait_head: bool,
+    has_non_portrait_head: bool,
+    trained_at_secs: Option<i64>,
+    folder_completed: bool,
+    last_holdout_auc: Option<f64>,
+}
+
+#[derive(Clone)]
+pub(super) struct LearningItemInput {
+    path: PathBuf,
+    label: Label,
+    stars: u8,
+    shot_time: Option<i64>,
+}
+
+pub(super) struct LearningPlanItem {
+    path: PathBuf,
+    signal: SignalKind,
+    shot_time: Option<i64>,
+}
+
+pub(super) fn collect_learning_candidates(
+    items: &[LearningItemInput],
+    folder_completed: bool,
+) -> (Vec<LearningPlanItem>, Vec<LearningItemInput>) {
+    let mut explicit = Vec::new();
+    let mut unpicked = Vec::new();
+    for item in items {
+        if let Some(signal) = SignalKind::from_entry_state(item.label, item.stars, false, false) {
+            explicit.push(LearningPlanItem { path: item.path.clone(), signal, shot_time: item.shot_time });
+        } else if folder_completed
+            && item.stars == 0
+            && SignalKind::from_entry_state(item.label, item.stars, false, true)
+                == Some(SignalKind::FolderCompletedUnpicked)
+        {
+            unpicked.push(item.clone());
+        }
+    }
+    (explicit, unpicked)
+}
+
+pub(super) struct TasteTrainOutcome {
+    added_explicit: usize,
+    added_unpicked: usize,
+    skipped_decode: usize,
+    stage: HeadStage,
+    pos_count: usize,
+    neg_count: usize,
+    has_portrait_head: bool,
+    has_non_portrait_head: bool,
+    holdout_auc: Option<f64>,
+    trained_at_secs: i64,
+}
+
+pub(super) fn train_and_persist_from_vault(
+    vault: &mut LabelVault,
+    vault_path: &Path,
+    model_path: &Path,
+    backbone: BackboneId,
+    now_secs: i64,
+    prior: Option<&ColdStartPrior>,
+    train_cfg: &TrainConfig,
+) -> Result<(TasteModel, Option<f64>), String> {
+    if vault.needs_compaction() {
+        vault.compact(vault_path).map_err(|e| e.to_string())?;
+    }
+    let entries = vault.entries_for_backbone(&backbone);
+    let model = TasteModel::train(&entries, backbone.clone(), now_secs, prior, train_cfg)?;
+    model.save(model_path).map_err(|e| e.to_string())?;
+    let pos = model.stats.pos_count;
+    let neg = model.stats.neg_count;
+    let auc = if pos >= 10 && neg >= 10 {
+        let split =
+            personalize::split_recent_holdout(&entries, (pos / 4).clamp(1, 5), (neg / 4).clamp(1, 5), false);
+        TasteModel::train(&split.train, backbone, now_secs, prior, train_cfg)
+            .ok()
+            .and_then(|tmp| personalize::evaluate_model(&tmp, &split.test, &[5]).auc_roc)
+    } else {
+        None
+    };
+    Ok((model, auc))
+}
+
+pub(super) struct TasteTrainJob {
+    rx: crossbeam_channel::Receiver<TasteTrainMsg>,
+    backbone: BackboneId,
+    progress: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    total: usize,
+}
+
+enum TasteTrainMsg {
+    Done(Result<TasteTrainOutcome, String>),
+    Canceled,
+}
+
+// Each worker opens its ONNX session only on its first embedding cache miss.
+struct PhotoEmbeddings {
+    cache: EmbeddingCache,
+    backbone: BackboneId,
+    #[cfg(feature = "ai")]
+    path: Option<PathBuf>,
+    #[cfg(feature = "ai")]
+    model: std::cell::OnceCell<Result<personalize::EmbedModel, String>>,
+}
+
+impl PhotoEmbeddings {
+    fn new(backbone: BackboneId) -> Self {
+        Self {
+            cache: EmbeddingCache::default_cache(),
+            #[cfg(feature = "ai")]
+            path: embed_model_existing_path(&backbone),
+            #[cfg(feature = "ai")]
+            model: Default::default(),
+            backbone,
+        }
+    }
+
+    #[cfg(feature = "ai")]
+    fn extract(&self, key: &str, img: &rawblow_core::decode::DecodedImage) -> Result<Vec<f32>, String> {
+        let model = self
+            .model
+            .get_or_init(|| {
+                let path = self.path.as_deref().ok_or_else(|| "Missing embedding model".to_owned())?;
+                personalize::EmbedModel::load_tuned(
+                    path,
+                    self.backbone.clone(),
+                    rawblow_core::quality::Accel::Cpu,
+                    Some(1),
+                )
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let embedding = model.embed(img)?;
+        self.cache.store(&self.backbone, key, &embedding)?;
+        Ok(embedding)
+    }
+
+    fn training_photo(
+        &self,
+        path: &Path,
+        shot_time: Option<i64>,
+        prior: Option<&ColdStartPrior>,
+    ) -> Result<Option<FolderPhotoRef>, String> {
+        let Some(key) = personalize::photo_key_for_path(path) else { return Ok(None) };
+        let (embedding, dhash) = match self.cache.load(&self.backbone, &key) {
+            Some(emb) => (emb, None),
+            None => {
+                #[cfg(not(feature = "ai"))]
+                return Ok(None);
+                #[cfg(feature = "ai")]
+                {
+                    let Ok(img) = rawblow_core::decode::decode_file(
+                        path,
+                        rawblow_core::decode::DecodeOptions { full_raw: false, max_edge: Some(320) },
+                    ) else {
+                        return Ok(None);
+                    };
+                    (self.extract(&key, &img)?, Some(rawblow_core::cull_ext::dhash(&img)))
+                }
+            }
+        };
+        let genre_portrait = prior.and_then(|p| p.score_axis(&embedding, "genre_portrait"));
+        let shot_time = shot_time.or_else(|| {
+            read_exif(path).and_then(|e| rawblow_core::cull_ext::PhotoMeta::from_exif(&e).datetime_secs)
+        });
+        Ok(Some(FolderPhotoRef {
+            photo_key: key,
+            embedding,
+            shot_time,
+            dhash,
+            burst_group: None,
+            genre_portrait,
+        }))
+    }
+}
+
+struct TasteTraining {
+    backbone: BackboneId,
+    config: TrainConfig,
+    folder: Option<String>,
+    completed: bool,
+    explicit: Vec<LearningPlanItem>,
+    unpicked: Vec<LearningItemInput>,
+}
+
+impl TasteTraining {
+    fn run(self, progress: &AtomicUsize, cancel: &AtomicBool) -> Result<Option<TasteTrainOutcome>, String> {
+        let vault_path = LabelVault::default_path();
+        let mut vault = LabelVault::load(&vault_path)?;
+        let model_path = TasteModel::default_path(&self.backbone);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs() as i64;
+        let prior = load_prior(&self.backbone);
+        let source = PhotoEmbeddings::new(self.backbone.clone());
+        let mut entries = Vec::new();
+        let mut refs = Vec::new();
+        let mut skipped_decode = 0;
+        let photos = self
+            .explicit
+            .into_iter()
+            .map(|i| (i.path, i.shot_time, Some(i.signal)))
+            .chain(self.unpicked.into_iter().map(|i| (i.path, i.shot_time, None)));
+        for (path, time, signal) in photos {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if let Some(photo) = source.training_photo(&path, time, prior.as_ref())? {
+                if let Some(signal) = signal {
+                    let existing = vault.get(&self.backbone, &photo.photo_key);
+                    entries.push(VaultEntry {
+                        dhash: photo.dhash.or_else(|| existing.and_then(|e| e.dhash)),
+                        labeled_at_secs: existing
+                            .filter(|e| e.signal == signal)
+                            .map_or(now, |e| e.labeled_at_secs),
+                        photo_key: photo.photo_key,
+                        backbone: self.backbone.clone(),
+                        embedding: photo.embedding,
+                        signal,
+                        folder_id: self.folder.clone(),
+                        shot_time: photo.shot_time,
+                        burst_group: None,
+                        genre_portrait: photo.genre_portrait,
+                    });
+                } else {
+                    refs.push(photo);
+                }
+            } else {
+                skipped_decode += 1;
+            }
+            progress.fetch_add(1, Ordering::Relaxed);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let added_explicit = entries.len();
+        for entry in entries {
+            vault.upsert_and_append(&vault_path, entry)?;
+        }
+        let added_unpicked = match self.folder.filter(|_| self.completed) {
+            Some(id) => {
+                vault.ingest_folder_completion_and_append(&vault_path, &id, &self.backbone, &refs, now)?
+            }
+            None => 0,
+        };
+        let (model, holdout_auc) = train_and_persist_from_vault(
+            &mut vault,
+            &vault_path,
+            &model_path,
+            self.backbone,
+            now,
+            prior.as_ref(),
+            &self.config,
+        )?;
+        Ok(Some(TasteTrainOutcome {
+            added_explicit,
+            added_unpicked,
+            skipped_decode,
+            stage: model.stage,
+            pos_count: model.stats.pos_count,
+            neg_count: model.stats.neg_count,
+            has_portrait_head: model.portrait_head.is_some(),
+            has_non_portrait_head: model.non_portrait_head.is_some(),
+            holdout_auc,
+            trained_at_secs: now,
+        }))
+    }
+}
 
 /// 컬링 캐시 서명의 세대. **디코딩 결과 픽셀의 의미가 바뀌면** 올려서 디스크에 남은
 /// cull-cache.json을 무효화한다(파일 mtime·설정은 그대로라 그것만으로는 안 걸러진다).
@@ -28,6 +330,8 @@ pub(super) enum AiCullMsg {
 #[derive(Clone, Default)]
 pub(super) struct CullExtra {
     /// 그룹 베스트의 선명도. 미적이 같거나 없거나 유한하지 않으면 이 값으로 순위를 가른다.
+    pub(super) taste_score: Option<f32>,
+    pub(super) fused_score: Option<f32>,
     pub(super) sharp: f32,
     pub(super) dhash: Option<u64>,
     pub(super) shot_time: Option<i64>,
@@ -68,6 +372,9 @@ pub(super) enum CullFact {
     TopN { rank: Option<usize>, n: usize },
     Burst(rawblow_core::cull_ext::GroupRank),
     Dedup(rawblow_core::cull_ext::GroupRank),
+    Taste { taste: f32, fused: f32, min: Option<f32>, fail: bool },
+    FusedRank { rank: usize, n: usize },
+    TechnicalOnly { fused: f32, min: Option<f32> },
     FaceMissing,
     FaceInLandscape,
     SharpAi { score: f32, min: f32 },
@@ -224,6 +531,20 @@ pub(super) fn cull_fact_text(lang: Lang, f: &CullFact) -> String {
             };
             trf(lang, tpl, &[&r.size.to_string(), &r.rank.to_string(), &r.keep.to_string()])
         }
+        CullFact::Taste { taste, fused, min: Some(min), fail: true } => {
+            let (score, limit) = cmp_nums(fused, min, 2, std::cmp::Ordering::Less);
+            trf(lang, "취향 {} · 종합 점수 미달 ({} < {})", &[&f2(taste), &score, &limit])
+        }
+        CullFact::Taste { taste, fused, min: Some(min), .. } =>
+            trf(lang, "취향 {} · 종합 {} (기준 {})", &[&f2(taste), &f2(fused), &f2(min)]),
+        CullFact::Taste { taste, fused, .. } =>
+            trf(lang, "취향 {} · 종합 {}", &[&f2(taste), &f2(fused)]),
+        CullFact::TechnicalOnly { fused, min: Some(min) } =>
+            trf(lang, "취향 점수 없음 · 기술 점수 {} (기준 {})", &[&f2(fused), &f2(min)]),
+        CullFact::TechnicalOnly { fused, min: None } =>
+            trf(lang, "취향 점수 없음 · 기술 점수 {}", &[&f2(fused)]),
+        CullFact::FusedRank { rank, n } =>
+            trf(lang, "종합 순위 {}위 (상위 {}장 유지)", &[&rank.to_string(), &n.to_string()]),
         CullFact::FaceMissing => tr(lang, "얼굴 없음 (얼굴 조건)").to_string(),
         CullFact::FaceInLandscape => tr(lang, "얼굴 있음 (풍경 장르)").to_string(),
         CullFact::SharpAi { score, min } if score < min => {
@@ -401,6 +722,8 @@ pub(super) fn cull_extra(
         (None, Default::default())
     };
     CullExtra {
+        taste_score: None,
+        fused_score: None,
         sharp: report.focus.sharpness,
         dhash,
         shot_time,
@@ -445,7 +768,244 @@ pub(super) struct CullMetaResult {
     pub(super) lenses: Vec<String>,
 }
 
+fn taste_status(
+    lang: Lang,
+    stage: Option<HeadStage>,
+    pos: usize,
+    neg: usize,
+    split: bool,
+    auc: Option<f64>,
+) -> String {
+    let mut s = match stage {
+        None => tr(lang, "미학습").to_owned(),
+        Some(HeadStage::ColdStart) => tr(lang, "콜드스타트 준비됨").to_owned(),
+        Some(HeadStage::Centroid) => trf(lang, "1단계 Centroid · 긍정 {}", &[&pos.to_string()]),
+        Some(HeadStage::Linear) => {
+            trf(lang, "2단계 선형 헤드 · 긍정 {} · 부정 {}", &[&pos.to_string(), &neg.to_string()])
+        }
+    };
+    if split {
+        s.push_str(tr(lang, " (장르 분리)"));
+    }
+    if let Some(auc) = auc {
+        s.push_str(&format!(" · AUC {auc:.2}"));
+    }
+    s
+}
+
 impl RawBlowApp {
+    fn refresh_taste_summary(&mut self) {
+        let backbone = self.cfg.ai_cull.personalize_backbone();
+        let vault = LabelVault::load(&LabelVault::default_path());
+        let model = TasteModel::load(&TasteModel::default_path(&backbone), &backbone).ok();
+        let mut pos = 0;
+        let mut neg = 0;
+        if let Ok(vault) = &vault {
+            for e in vault.entries_for_backbone(&backbone) {
+                match e.signal.polarity() {
+                    SignalPolarity::Positive => pos += 1,
+                    SignalPolarity::Negative => neg += 1,
+                    SignalPolarity::Neutral => {}
+                }
+            }
+        }
+        let folder_completed = self
+            .folder
+            .as_ref()
+            .zip(vault.as_ref().ok())
+            .is_some_and(|(p, v)| v.is_folder_completed(&p.to_string_lossy()));
+        let trained_at_secs = model.as_ref().map(|m| m.trained_at_secs);
+        self.taste_summary = Some(TasteSummary {
+            embed_model_ready: embed_model_existing_path(&backbone).is_some(),
+            has_coldstart: load_prior(&backbone).is_some(),
+            vault_pos: pos,
+            vault_neg: neg,
+            folder_completed,
+            stage: model.as_ref().map(|m| m.stage),
+            has_portrait_head: model.as_ref().is_some_and(|m| m.portrait_head.is_some()),
+            has_non_portrait_head: model.as_ref().is_some_and(|m| m.non_portrait_head.is_some()),
+            trained_at_secs,
+            last_holdout_auc: self
+                .taste_holdout
+                .as_ref()
+                .filter(|(b, time, _)| *b == backbone && Some(*time) == trained_at_secs)
+                .map(|(_, _, a)| *a),
+            backbone,
+        });
+    }
+
+    fn start_taste_training(&mut self) {
+        if self.taste_train.is_some() {
+            return;
+        }
+        let inputs: Vec<_> = self
+            .items
+            .iter()
+            .map(|it| LearningItemInput {
+                path: it.entry.display.clone(),
+                label: it.entry.label,
+                stars: it.entry.stars,
+                shot_time: it
+                    .exif
+                    .as_ref()
+                    .and_then(|e| e.datetime.as_deref())
+                    .and_then(rawblow_core::cull_ext::parse_exif_datetime),
+            })
+            .collect();
+        let completed = self.taste_mark_folder_done;
+        let (explicit, unpicked) = collect_learning_candidates(&inputs, completed);
+        let total = explicit.len() + unpicked.len();
+        let backbone = self.cfg.ai_cull.personalize_backbone();
+        let task = TasteTraining {
+            backbone: backbone.clone(),
+            config: self.cfg.ai_cull.personalize_train_config(),
+            folder: self.folder.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            completed,
+            explicit,
+            unpicked,
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let progress = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.taste_train =
+            Some(TasteTrainJob { rx, backbone, progress: progress.clone(), cancel: cancel.clone(), total });
+        std::thread::spawn(move || {
+            let msg = match task.run(&progress, &cancel) {
+                Ok(None) => TasteTrainMsg::Canceled,
+                Ok(Some(outcome)) => TasteTrainMsg::Done(Ok(outcome)),
+                Err(error) => TasteTrainMsg::Done(Err(error)),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    pub(super) fn pump_taste_train(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.taste_train.as_ref() else { return };
+        match job.rx.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(_) => self.toast_error(tr(self.lang, "학습 작업이 중단되었습니다").into()),
+            Ok(TasteTrainMsg::Canceled) => self.toast_info(tr(self.lang, "학습을 취소했습니다").into()),
+            Ok(TasteTrainMsg::Done(Err(e))) => self.toast_error(trf(self.lang, "취향 학습 실패 · {}", &[&e])),
+            Ok(TasteTrainMsg::Done(Ok(o))) => {
+                self.taste_holdout = o.holdout_auc.map(|a| (job.backbone.clone(), o.trained_at_secs, a));
+                let status = taste_status(
+                    self.lang,
+                    Some(o.stage),
+                    o.pos_count,
+                    o.neg_count,
+                    o.has_portrait_head || o.has_non_portrait_head,
+                    o.holdout_auc,
+                );
+                self.toast_notice(trf(
+                    self.lang,
+                    "{} · 학습 {}장 · 미선택 {}장 · 건너뜀 {}장",
+                    &[
+                        &status,
+                        &o.added_explicit.to_string(),
+                        &o.added_unpicked.to_string(),
+                        &o.skipped_decode.to_string(),
+                    ],
+                ));
+            }
+        }
+        self.taste_train = None;
+        self.refresh_taste_summary();
+    }
+
+    fn reset_taste_for_backbone(&mut self) {
+        if self.taste_train.is_some() {
+            return;
+        }
+        let backbone = self.cfg.ai_cull.personalize_backbone();
+        let result = (|| -> Result<(), String> {
+            let path = LabelVault::default_path();
+            let mut vault = LabelVault::load(&path)?;
+            vault.clear_backbone_and_append(&path, &backbone)?;
+            vault.compact(&path).map_err(|e| e.to_string())?;
+            match std::fs::remove_file(TasteModel::default_path(&backbone)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            }
+        })();
+        self.taste_reset_confirm = false;
+        self.refresh_taste_summary();
+        match result {
+            Ok(()) => self.toast_info(tr(self.lang, "취향을 초기화했습니다").into()),
+            Err(e) => self.toast_error(trf(self.lang, "취향 초기화 실패 · {}", &[&e])),
+        }
+    }
+
+    fn ui_taste_training(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        if self.taste_summary.as_ref().is_none_or(|s| s.backbone != self.cfg.ai_cull.personalize_backbone()) {
+            self.taste_reset_confirm = false;
+            self.refresh_taste_summary();
+        }
+        let Some(s) = &self.taste_summary else { return };
+        #[cfg(not(feature = "ai"))]
+        ui.label(tr(lang, "이 빌드에서는 저장된 임베딩만 학습할 수 있습니다"));
+        if !s.embed_model_ready {
+            ui.colored_label(
+                theme::REJECT,
+                trf(
+                    lang,
+                    "임베딩 모델 없음 — models/{} 필요",
+                    &[s.backbone.embed_onnx_filename().unwrap_or_default()],
+                ),
+            );
+        }
+        let stage = s.stage.or(s.has_coldstart.then_some(HeadStage::ColdStart));
+        ui.label(taste_status(
+            lang,
+            stage,
+            s.vault_pos,
+            s.vault_neg,
+            s.has_portrait_head || s.has_non_portrait_head,
+            s.last_holdout_auc,
+        ));
+        let mut train = false;
+        let mut reset = false;
+        ui.horizontal_wrapped(|ui| {
+            if let Some(job) = &self.taste_train {
+                let done = job.progress.load(Ordering::Relaxed);
+                ui.label(trf(lang, "학습 중 {} / {}", &[&done.to_string(), &job.total.to_string()]));
+                if ui.add_enabled(done < job.total, egui::Button::new(tr(lang, "취소"))).clicked() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                train = ui
+                    .add_enabled(
+                        s.embed_model_ready && !self.items.is_empty(),
+                        egui::Button::new(tr(lang, "셀렉한 파일 학습하기")),
+                    )
+                    .clicked();
+            }
+            let response = ui
+                .checkbox(&mut self.taste_mark_folder_done, tr(lang, "폴더 컬링 완료"))
+                .on_hover_text(tr(lang, "미선택 사진도 약한 비선호로 함께 학습합니다"));
+            if s.folder_completed {
+                response.on_hover_text(tr(lang, "이전에 완료한 폴더입니다"));
+            }
+            if self.taste_train.is_none() && s.vault_pos + s.vault_neg > 0 {
+                let label =
+                    if self.taste_reset_confirm { "다시 눌러 초기화" } else { "취향 초기화" };
+                if ui.small_button(tr(lang, label)).clicked() {
+                    reset = self.taste_reset_confirm;
+                    self.taste_reset_confirm = true;
+                }
+            }
+        });
+        if train {
+            self.start_taste_training();
+        }
+        if reset {
+            self.reset_taste_for_backbone();
+        }
+    }
+
     /// AI 컬링 카메라/렌즈 리스트박스용 distinct 목록을 백그라운드로 한 번 수집한다(#51 후속).
     /// 현재 generation에 대해 아직 수집을 시작하지 않았을 때만 띄운다 — 폴더가 바뀌면 generation이
     /// 올라가 자동 재수집. EXIF prefix read를 워커 스레드에서 돌려 UI(특히 NAS)를 막지 않는다.
@@ -800,6 +1360,7 @@ impl RawBlowApp {
         let mut c = self.cfg.ai_cull.clone();
         // 메뉴에서 제외된 미동작 옵션(#53)은 강제 해제 — 옛 설정의 잔류 true가 any_enabled를
         // 무의미하게 켜거나 보이지 않는 필터로 작동하지 않게 한다(저장 시 함께 꺼짐).
+        if c.use_personalize { c.use_aesthetic = false; }
         c.use_eyes_open = false;
         c.use_custom_prompt = false;
         let mut do_start = false;
@@ -912,10 +1473,16 @@ impl RawBlowApp {
                         .clicked()
                     {
                         c.use_aesthetic = !c.use_aesthetic;
+                        if c.use_aesthetic { c.use_personalize = false; }
+                    }
+                    if check_chip(ui, tr(lang, "내 취향 AI"), None, theme::ACCENT, c.use_personalize) {
+                        c.use_personalize = !c.use_personalize;
+                        if c.use_personalize { c.use_aesthetic = false; }
                     }
                 });
                 // 미적 모델 상태는 칩 바로 아래(#70): OPTIONS(고급 접힘) 안에 숨기면 기본
                 // 모드에서 미적 AI를 켠 새 설치가 시작 버튼이 왜 비활성인지 알 수 없다.
+                if c.use_personalize { self.ui_taste_training(ui); }
                 let opt_spec = c.model_spec();
                 let opt_model_ok = c.use_aesthetic && Self::model_present(opt_spec);
                 if c.use_aesthetic {
@@ -987,7 +1554,7 @@ impl RawBlowApp {
 
                 if c.advanced_open {
                 // ── OPTIONS ── 켠 검사의 세부값. METADATA와 동일 위계: [이름/토글 | 값].
-                if c.use_focus || c.use_exposure || c.use_tilt || c.use_aesthetic {
+                if c.use_focus || c.use_exposure || c.use_tilt || c.use_aesthetic || c.use_personalize {
                     section_label(ui, tr(lang, "옵션"));
                 }
                 egui::Grid::new("aicull_options_grid")
@@ -1017,6 +1584,40 @@ impl RawBlowApp {
                         if c.use_tilt {
                             ui.label(egui::RichText::new(tr(lang, "허용 기울기")).font(mono(11.0)).color(theme::INK3));
                             ui.add(egui::Slider::new(&mut c.tilt_max_deg, 0.5..=10.0).suffix("°").fixed_decimals(1));
+                            ui.end_row();
+                        }
+                        if c.use_personalize {
+                            ui.label(tr(lang, "백본"));
+                            ui.horizontal(|ui| {
+                                for b in ClipIqaBackbone::ALL {
+                                    if ui.selectable_label(c.backbone == b, b.label()).clicked() && c.backbone != b {
+                                        c.backbone = b;
+                                        self.cfg.ai_cull.backbone = b;
+                                        self.taste_reset_confirm = false;
+                                        self.refresh_taste_summary();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(tr(lang, "선택 기준"));
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(c.top_n > 0, tr(lang, "상위 N장")).clicked() && c.top_n == 0 { c.top_n = 20; }
+                                if ui.selectable_label(c.top_n == 0, tr(lang, "임계값")).clicked() { c.top_n = 0; }
+                                if c.top_n > 0 {
+                                    ui.add(egui::DragValue::new(&mut c.top_n).range(1..=9999).suffix(tr(lang, "장")));
+                                } else { ui.add(egui::Slider::new(&mut c.personalize_min, 0.0..=1.0)); }
+                            });
+                            ui.end_row();
+                            ui.label(tr(lang, "취향 비중"));
+                            ui.add(egui::Slider::new(&mut c.personalize_taste_weight, 0.0..=1.0));
+                            ui.end_row();
+                            ui.label(tr(lang, "반감기 (일)"));
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut c.personalize_half_life_days).range(0..=3650));
+                                ui.label(tr(lang, "0=전체 기억"));
+                            });
+                            ui.end_row();
+                            ui.checkbox(&mut c.personalize_genre_split, tr(lang, "장르별 헤드 분리"));
                             ui.end_row();
                         }
                         if c.use_aesthetic {
@@ -1474,7 +2075,9 @@ impl RawBlowApp {
                                         let object_blocks = c.use_object
                                             && (!Self::model_present(config::OBJECT_MODEL)
                                                 || rawblow_core::object_detect::coco_index(&c.object_class).is_none());
-                                        let can_start = c.any_enabled() && count > 0 && !aesthetic_blocks && !face_blocks && !sharp_blocks && !object_blocks;
+                                        let personalize_blocks = c.use_personalize && !self.taste_summary.as_ref().is_some_and(|s|
+                                            cfg!(feature = "ai") && s.embed_model_ready && (s.trained_at_secs.is_some() || s.has_coldstart));
+                                        let can_start = !personalize_blocks && c.any_enabled() && count > 0 && !aesthetic_blocks && !face_blocks && !sharp_blocks && !object_blocks;
                                         if ui.add_enabled(can_start, egui::Button::new(egui::RichText::new(format!("  {}  ", tr(lang, "컬링 시작"))).color(Color32::from_rgb(0x0a, 0x14, 0x20))).fill(theme::ACCENT)).clicked() {
                                             do_start = true;
                                         }
@@ -1499,6 +2102,10 @@ impl RawBlowApp {
         self.cfg.ai_cull = c;
         if toggle_protected {
             self.apply_protected_filter(!self.protected_only);
+        }
+        if do_cancel || do_start || do_download.is_some() {
+            self.taste_summary = None;
+            self.taste_reset_confirm = false;
         }
         if do_cancel {
             let _ = config::save(&self.cfg);
@@ -1547,6 +2154,23 @@ impl RawBlowApp {
     /// (M1 Max 실측: ViT-B/32 55→190 img/s, ViT-L/14 5.6→12.5 img/s). 진행률은 원자 카운터로.
     pub(super) fn start_ai_cull(&mut self) {
         let cfg = self.cfg.ai_cull.clone();
+        let personal = cfg.use_personalize;
+        let backbone = cfg.personalize_backbone();
+        let prior = personal.then(|| load_prior(&backbone)).flatten();
+        let taste_model = personal.then(|| {
+            TasteModel::load(&TasteModel::default_path(&backbone), &backbone).ok().or_else(|| {
+                TasteModel::train(&[], backbone.clone(), 0, Some(prior.as_ref()?), &cfg.personalize_train_config()).ok()
+            })
+        }).flatten();
+        let fusion = cfg.personalize_fusion_config();
+        let make_extra = move |q: &rawblow_core::quality::QualityReport, dh, path: &Path, need_meta| {
+            let mut extra = cull_extra(q, dh, path, need_meta);
+            if personal {
+                extra.taste_score = q.aesthetic;
+                extra.fused_score = q.aesthetic.map(|_| personalize::fuse_score(q.aesthetic, q, &fusion));
+            }
+            extra
+        };
         let mut criteria = cfg.criteria();
         let use_af = cfg.use_af_focus && cfg.use_focus;
         // top_n: 미적 채점 대상과 캐시 재사용 판단(점수가 필요한 컷인지)에 쓴다.
@@ -1562,7 +2186,7 @@ impl RawBlowApp {
         let spec = cfg.model_spec();
         #[cfg(feature = "ai")]
         let model_path: Option<PathBuf> =
-            if cfg.use_aesthetic && Self::model_present(spec) { Some(Self::model_path(spec)) } else { None };
+            if !personal && cfg.use_aesthetic && Self::model_present(spec) { Some(Self::model_path(spec)) } else { None };
         #[cfg(not(feature = "ai"))]
         let model_path: Option<PathBuf> = None;
 
@@ -1616,7 +2240,7 @@ impl RawBlowApp {
         let object_model_path: Option<PathBuf> = None;
         let need_object = object_model_path.is_some();
         // 디코드 해상도는 실제로 돌릴 검사(모델이 있는 검출기 포함)에 맞춘다 — cull_decode_edge.
-        let cull_edge = cull_decode_edge(cfg.use_focus, cfg.use_tilt, need_face, need_sharp, need_object);
+        let cull_edge = cull_decode_edge(cfg.use_focus || personal, cfg.use_tilt, need_face, need_sharp, need_object);
         // GPU 모드: CoreML/WebGPU EP, intra 무관. 워커는 동시 세션으로 GPU 처리량을 채운다(메모리 ≈ N×모델).
         // CPU 모드: intra=1 세션을 코어 수만큼.
         let use_gpu = cfg.use_gpu && model_path.is_some();
@@ -1625,7 +2249,8 @@ impl RawBlowApp {
         #[cfg(feature = "ai")]
         let intra = if use_gpu { None } else { Some(1usize) };
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let model_bytes = model_path.as_ref().and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
+        let embed_path = personal.then(|| embed_model_existing_path(&backbone)).flatten();
+        let model_bytes = embed_path.as_ref().or(model_path.as_ref()).and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
         // GPU는 한 워커가 chunk를 모아 배치 추론, CPU는 1장씩.
         // **WebGPU(Windows)는 동시 세션이 크래시**('command encoder already encoding')하므로 워커들이
         // 세션 하나를 공유(Mutex가 추론을 직렬화, 디코드+CV는 병렬). CoreML(mac)은 동시 세션 OK라 워커별.
@@ -1691,6 +2316,14 @@ impl RawBlowApp {
                 AF_FOCUS_EPOCH.hash(&mut h);
             }
             model_id.hash(&mut h);
+            if personal {
+                (personal, backbone.id_str(), taste_model.as_ref().map(|m| m.trained_at_secs),
+                    cfg.personalize_taste_weight.to_bits()).hash(&mut h);
+                // Distinguish successive models saved within the same second, including cold-start updates.
+                for path in [Some(TasteModel::default_path(&backbone)), coldstart_prior_path(&backbone)] {
+                    path.and_then(|p| std::fs::metadata(p).ok()?.modified().ok()).hash(&mut h);
+                }
+            }
             // 얼굴·sharp·객체 검사 여부는 보고서를 바꾸므로 캐시 네임스페이스를 분리한다.
             need_face.hash(&mut h);
             need_sharp.hash(&mut h);
@@ -1700,6 +2333,10 @@ impl RawBlowApp {
         let cache = self.cull_cache.clone();
         let cache_hits = Arc::new(AtomicUsize::new(0));
 
+        #[cfg(feature = "ai")]
+        let taste_model = taste_model.map(Arc::new);
+        #[cfg(feature = "ai")]
+        let prior = prior.map(Arc::new);
         let mut handles = Vec::with_capacity(n_workers);
         for _ in 0..n_workers {
             let targets = targets.clone();
@@ -1720,6 +2357,13 @@ impl RawBlowApp {
             let axes_model_path = axes_model_path.clone();
             #[cfg(feature = "ai")]
             let object_model_path = object_model_path.clone();
+            let make_extra = make_extra.clone();
+            #[cfg(feature = "ai")]
+            let taste_model = taste_model.clone();
+            #[cfg(feature = "ai")]
+            let prior = prior.clone();
+            #[cfg(feature = "ai")]
+            let source = taste_model.as_ref().map(|_| PhotoEmbeddings::new(backbone.clone()));
             handles.push(std::thread::spawn(move || {
                 // 공유 세션 모드면 Arc 클론, 아니면 워커 전용 세션 로드(CPU=intra1, CoreML=동시).
                 // 로드 실패 시 CV-only 폴백.
@@ -1780,6 +2424,7 @@ impl RawBlowApp {
                         let cached = mtime.and_then(|mt| {
                             cache.lock().ok().and_then(|c| {
                                 c.get(path)
+                                    .filter(|e| !personal || e.report.aesthetic.is_some())
                                     .filter(|e| cull_cache_usable(e, mt, sig, need_dhash, criteria, top_n))
                                     .map(|e| (e.report, e.dhash))
                             })
@@ -1790,7 +2435,7 @@ impl RawBlowApp {
                                 g.push((*real, cv, report.aesthetic));
                             }
                             // 판정 근거(#91)에 보고서가 필요하므로 항상 기록한다(need_meta 아니면 EXIF 안 읽음).
-                            let ex = cull_extra(&report, dh, path, need_meta);
+                            let ex = make_extra(&report, dh, path, need_meta);
                             if let Ok(mut m) = extras.lock() {
                                 m.insert(*real, ex);
                             }
@@ -1800,7 +2445,13 @@ impl RawBlowApp {
                         }
                         // 미스: 디코드+CV(패닉 격리). 미적 추론은 2단계에서.
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            cull_decode_cv(path, criteria, use_af, cull_edge)
+                            let mut measure = criteria;
+                            if personal {
+                                measure.use_focus = true;
+                                measure.use_tilt = true;
+                                measure.use_exposure = true;
+                            }
+                            cull_decode_cv(path, measure, use_af, cull_edge)
                         }))
                         .ok()
                         .flatten();
@@ -1826,6 +2477,16 @@ impl RawBlowApp {
                             #[cfg(feature = "ai")]
                             if let (Some(om), Some(idx)) = (object_model.as_ref(), object_class_idx) {
                                 q.object_match = om.detected(&img).map(|set| set.contains(&idx));
+                            }
+                            #[cfg(feature = "ai")]
+                            if let (Some(source), Some(model)) = (&source, &taste_model) {
+                                q.aesthetic = rawblow_core::quality::finite_score((|| {
+                                    let key = personalize::photo_key_for_path(path)?;
+                                    let emb = source.cache.load(&source.backbone, &key)
+                                        .or_else(|| source.extract(&key, &img).ok())?;
+                                    let genre = prior.as_ref().and_then(|p| p.score_axis(&emb, "genre_portrait"));
+                                    model.score(&emb, genre)
+                                })());
                             }
                             imgs.push(img);
                             metas.push((*real, q, cv));
@@ -1881,14 +2542,14 @@ impl RawBlowApp {
                     if let Ok(mut m) = extras.lock() {
                         for (k, (real, q, _)) in metas.iter().enumerate() {
                             let path = &miss_keys[k].0;
-                            m.insert(*real, cull_extra(q, dhashes.get(k).copied().flatten(), path, need_meta));
+                            m.insert(*real, make_extra(q, dhashes.get(k).copied().flatten(), path, need_meta));
                         }
                     }
                     // 4단계: 미스 보고서를 캐시에 저장(다음 재컬링에서 디코드/추론 생략).
                     // 필요한 미적 채점이 실패한 보고서는 저장하지 않는다(다음 실행에서 다시 채점).
                     if let Ok(mut c) = cache.lock() {
                         for (k, ((_, q, cv), (path, mtime))) in metas.iter().zip(miss_keys.iter()).enumerate() {
-                            if q.aesthetic.is_none() && needs_aesthetic(criteria, top_n, *cv) {
+                            if q.aesthetic.is_none() && (personal || needs_aesthetic(criteria, top_n, *cv)) {
                                 continue;
                             }
                             if let Some(mt) = mtime {
@@ -2124,9 +2785,20 @@ impl RawBlowApp {
         mut results: Vec<(usize, Verdict, Option<f32>)>,
         extras: std::collections::HashMap<usize, CullExtra>,
         cache_hits: usize,
-        c: config::AiCullConfig,
+        mut c: config::AiCullConfig,
     ) {
         let lang = self.lang;
+        if c.use_personalize {
+            c.use_aesthetic = false;
+            if !results.iter().any(|(i, _, a)| {
+                let ex = extras.get(i);
+                [*a, ex.and_then(|e| e.taste_score), ex.and_then(|e| e.fused_score)]
+                    .into_iter().flatten().any(f32::is_finite)
+            }) {
+                self.toast_error(tr(lang, "취향 점수를 계산하지 못했습니다").into());
+                return;
+            }
+        }
         // 지난 실행의 근거는 지운다(#91) — 이번에 판정하지 않은 사진(디코드 실패·범위 밖)에
         // 다른 설정으로 낸 옛 근거가 남아 보이지 않게.
         for it in &mut self.items {
@@ -2192,8 +2864,41 @@ impl RawBlowApp {
             || !c.camera_contains.trim().is_empty()
             || !c.lens_contains.trim().is_empty();
         let group_active = meta_active || c.use_burst || c.use_dedup;
-        let group_verdicts: Vec<rawblow_core::cull_ext::GroupOutcome> = if group_active {
-            use rawblow_core::cull_ext::{CullItem, GroupCullParams};
+        let group_params = rawblow_core::cull_ext::GroupCullParams {
+            use_meta: meta_active, meta_filter: c.meta_filter(),
+            use_burst: c.use_burst, burst_gap_secs: i64::from(c.burst_gap_secs), burst_keep: c.burst_keep as usize,
+            use_dedup: c.use_dedup, dedup_hamming: c.dedup_hamming, dedup_keep: c.dedup_keep as usize,
+        };
+        let min_fused = (c.top_n == 0).then_some(c.personalize_min);
+        let mut personal_outcomes = std::collections::HashMap::new();
+        let group_verdicts: Vec<rawblow_core::cull_ext::GroupOutcome> = if c.use_personalize {
+            // Only genre-eligible shots compete for burst, duplicate and global slots.
+            let mut candidates = Vec::new();
+            let mut indices = Vec::new();
+            let mut groups = Vec::with_capacity(results.len());
+            for (real, _, a) in &results {
+                let ex = extras.get(real);
+                let included = ex.is_some_and(|e| group_params.meta_filter.passes(&e.meta));
+                groups.push(rawblow_core::cull_ext::GroupOutcome { included, good: false, burst: None, dedup: None });
+                if let Some((e, report)) = ex.and_then(|e| Some((e, e.report?))) {
+                    if c.use_genre && e.face.is_some_and(|has| has != c.genre_portrait) { continue; }
+                    indices.push((groups.len() - 1, *real));
+                    candidates.push(personalize::PersonalizedCandidate {
+                        report, taste_score: e.taste_score.or(*a), eyes_open: None,
+                        dhash: e.dhash, shot_time: e.shot_time, meta: e.meta.clone(),
+                    });
+                }
+            }
+            let outcomes = personalize::fusion::rank_and_cull(&candidates, &c.criteria(), &group_params,
+                &c.personalize_fusion_config(), c.top_n, min_fused);
+            for ((i, real), outcome) in indices.into_iter().zip(outcomes) {
+                groups[i] = outcome.group;
+                groups[i].good = outcome.good;
+                personal_outcomes.insert(real, outcome);
+            }
+            groups
+        } else if group_active {
+            use rawblow_core::cull_ext::CullItem;
             let items: Vec<CullItem> = results
                 .iter()
                 .map(|(real, v, a)| {
@@ -2209,17 +2914,7 @@ impl RawBlowApp {
                     }
                 })
                 .collect();
-            let p = GroupCullParams {
-                use_meta: meta_active,
-                meta_filter: c.meta_filter(),
-                use_burst: c.use_burst,
-                burst_gap_secs: c.burst_gap_secs as i64,
-                burst_keep: c.burst_keep as usize,
-                use_dedup: c.use_dedup,
-                dedup_hamming: c.dedup_hamming,
-                dedup_keep: c.dedup_keep as usize,
-            };
-            rawblow_core::cull_ext::explain_group_culling(&items, &p)
+            rawblow_core::cull_ext::explain_group_culling(&items, &group_params)
         } else {
             Vec::new()
         };
@@ -2253,7 +2948,24 @@ impl RawBlowApp {
             };
             // 얼굴/장르 하드필터로 강등.
             let is_good = is_good && !face_excluded(real);
-            let note = build_cull_note(&c, extras.get(real), aesthetic_ranks.get(real).copied(), group, is_good);
+            let mut note = build_cull_note(&c, extras.get(real), aesthetic_ranks.get(real).copied(), group, is_good);
+            if let Some(o) = personal_outcomes.get(real) {
+                let min = min_fused.filter(|_| o.rank.is_some() && o.gate_failures.is_empty());
+                let fail = min.is_some_and(|cut| o.fused_score < cut);
+                let fact = match o.taste_score {
+                    Some(taste) => CullFact::Taste { taste, fused: o.fused_score, min, fail },
+                    None => CullFact::TechnicalOnly { fused: o.fused_score, min },
+                };
+                if fail { note.primary.push(fact); } else { note.secondary.push(fact); }
+                if let Some(rank) = o.rank.filter(|_| c.top_n > 0) {
+                    let fact = CullFact::FusedRank { rank, n: c.top_n };
+                    if rank > c.top_n { note.primary.push(fact); } else { note.secondary.push(fact); }
+                }
+            } else if c.use_personalize {
+                if let Some((taste, fused)) = extras.get(real).and_then(|e| e.taste_score.zip(e.fused_score)) {
+                    note.secondary.push(CullFact::Taste { taste, fused, min: None, fail: false });
+                }
+            }
             let Some(it) = self.items.get_mut(*real) else { continue };
             it.cull_note = Some(note);
             if is_good { good += 1; } else { bad += 1; }
@@ -2630,6 +3342,133 @@ mod tests {
         assert_eq!(super::af_focus_regions(&one, 1).len(), 1);
     }
     // ── 판정 적용(apply_cull_verdicts) ──
+    #[test]
+    fn learning_requires_explicit_signals_or_a_completed_folder() {
+        use super::{collect_learning_candidates, Label, LearningItemInput, SignalKind};
+        let items: Vec<_> = [
+            (Label::Pick, 0),
+            (Label::Reject, 0),
+            (Label::Unrated, 4),
+            (Label::Unrated, 0),
+            (Label::Hold, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (label, stars))| LearningItemInput {
+            path: i.to_string().into(),
+            label,
+            stars,
+            shot_time: Some(i as i64),
+        })
+        .collect();
+        for done in [false, true] {
+            let (selected, unpicked) = collect_learning_candidates(&items, done);
+            assert_eq!(
+                selected.iter().map(|i| i.signal).collect::<Vec<_>>(),
+                [SignalKind::Pick, SignalKind::Reject, SignalKind::Star4]
+            );
+            assert_eq!(unpicked.len(), usize::from(done));
+            if done {
+                assert_eq!(unpicked[0].path, items[3].path);
+            }
+        }
+    }
+
+    #[test]
+    fn train_compacts_vault_saves_model_and_evaluates_holdout() {
+        use super::{BackboneId, LabelVault, SignalKind, TasteModel, VaultEntry};
+        let dir = std::env::temp_dir().join(format!(
+            "rawblow-train-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("vault.jsonl");
+        let model_path = dir.join("taste.json");
+        std::fs::write(&path, b"damaged record\n").unwrap();
+        let mut v = LabelVault::load(&path).unwrap();
+        let backbone = BackboneId::Custom("fixture".into());
+        for i in 0..24 {
+            let positive = i % 2 == 0;
+            v.upsert_and_append(
+                &path,
+                VaultEntry {
+                    photo_key: i.to_string(),
+                    backbone: backbone.clone(),
+                    embedding: vec![if positive { 1.0 } else { -1.0 }, 0.1],
+                    signal: if positive { SignalKind::Pick } else { SignalKind::Reject },
+                    labeled_at_secs: i,
+                    folder_id: None,
+                    shot_time: None,
+                    dhash: None,
+                    burst_group: None,
+                    genre_portrait: None,
+                },
+            )
+            .unwrap();
+        }
+        assert!(v.needs_compaction());
+        let (model, auc) = super::train_and_persist_from_vault(
+            &mut v,
+            &path,
+            &model_path,
+            backbone.clone(),
+            25,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(auc, Some(1.0));
+        let saved = TasteModel::load(&model_path, &backbone).unwrap();
+        assert_eq!(saved.global, model.global);
+        assert_eq!((saved.stats.pos_count, saved.stats.neg_count), (12, 12));
+        assert_eq!(saved.score(&[1.0, 0.1], None), model.score(&[1.0, 0.1], None));
+        let v = LabelVault::load(&path).unwrap();
+        assert_eq!((v.len(), v.corrupt_lines_skipped()), (24, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn personal_top_one_preserves_hard_gate_and_undo() {
+        use super::{CullFact, Label, Verdict};
+        let mut app = cull_app(2);
+        let mut blur = sample_report();
+        blur.focus.sharpness = 0.05;
+        let mut a = extra_with(blur);
+        a.taste_score = Some(0.99);
+        let mut b = extra_with(sample_report());
+        b.taste_score = Some(0.65);
+        let cfg =
+            super::config::AiCullConfig { use_personalize: true, focus_thresh: 0.5, top_n: 1, ..note_cfg() };
+        app.apply_cull_verdicts(
+            vec![(0, Verdict::Good, None), (1, Verdict::Good, None)],
+            [(0, a), (1, b)].into(),
+            0,
+            cfg,
+        );
+        assert_eq!(app.items[0].entry.label, Label::Reject);
+        assert_eq!(app.items[1].entry.label, Label::Pick);
+        let blur = app.items[0].cull_note.as_ref().unwrap();
+        assert!(blur.primary.iter().any(|f| matches!(f, CullFact::Check(chk) if chk.fail)));
+        assert!(blur.secondary.iter().any(|f| matches!(f, CullFact::Taste { taste: 0.99, fail: false, .. })));
+        let sharp = app.items[1].cull_note.as_ref().unwrap();
+        assert!(sharp.secondary.contains(&CullFact::FusedRank { rank: 1, n: 1 }));
+        assert!(sharp.secondary.iter().any(|f| matches!(f, CullFact::Taste { taste: 0.65, .. })));
+        app.undo();
+        assert!(app.items.iter().all(|it| it.entry.label == Label::Unrated));
+    }
+
+    #[test]
+    fn taste_fact_uses_localized_scores_and_cutoff() {
+        use super::{cull_fact_text, CullFact, Lang};
+        let f = CullFact::Taste { taste: 0.7, fused: 0.54, min: Some(0.55), fail: true };
+        for (lang, prefix) in [(Lang::Ko, "취향"), (Lang::En, "Taste"), (Lang::Ja, "好み")] {
+            let line = cull_fact_text(lang, &f);
+            assert!(line.starts_with(prefix));
+            assert!(line.contains("0.70") && line.contains("0.54 < 0.55"));
+        }
+    }
+
     fn cull_app(n: usize) -> super::RawBlowApp {
         let mut app = super::RawBlowApp::for_settings_qa();
         app.items = (0..n)

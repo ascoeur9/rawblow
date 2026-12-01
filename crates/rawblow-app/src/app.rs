@@ -286,6 +286,11 @@ pub struct RawBlowApp {
     // AI 컬링(#50): 설정 다이얼로그 표시 여부 + 진행 중인 채점 작업.
     ai_cull_open: bool,
     ai_cull: Option<AiCullJob>,
+    taste_train: Option<culling::TasteTrainJob>,
+    taste_summary: Option<culling::TasteSummary>,
+    taste_mark_folder_done: bool,
+    taste_reset_confirm: bool,
+    taste_holdout: Option<(rawblow_core::personalize::BackboneId, i64, f64)>,
     // 진행 중 컬링 버튼(프로그레스바) 재클릭 시 뜨는 취소 확인 모달.
     ai_cull_cancel_confirm: bool,
     // 컬링 중 폴더를 바꾸려 할 때 뜨는 확인 모달(예 누르면 컬링 취소 후 이 폴더를 연다).
@@ -524,6 +529,11 @@ impl RawBlowApp {
             organize: None,
             ai_cull_open: false,
             ai_cull: None,
+            taste_train: None,
+            taste_summary: None,
+            taste_mark_folder_done: false,
+            taste_reset_confirm: false,
+            taste_holdout: None,
             ai_cull_cancel_confirm: false,
             ai_cull_folder_confirm: None,
             cull_cache: Arc::new(std::sync::Mutex::new(load_cull_cache())),
@@ -749,6 +759,11 @@ impl RawBlowApp {
             organize: None,
             ai_cull_open: false,
             ai_cull: None,
+            taste_train: None,
+            taste_summary: None,
+            taste_mark_folder_done: false,
+            taste_reset_confirm: false,
+            taste_holdout: None,
             ai_cull_cancel_confirm: false,
             ai_cull_folder_confirm: None,
             cull_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -812,6 +827,9 @@ impl RawBlowApp {
     }
 
     fn open_folder(&mut self, folder: PathBuf) {
+        self.taste_mark_folder_done = false;
+        self.taste_reset_confirm = false;
+        self.taste_summary = None;
         // 폴더를 떠나기 전 지금 보던 사진을 재개 위치로 남긴다(#86). 아래 config::save가
         // 디스크까지 확정하므로 여기서 따로 저장하지 않는다.
         self.remember_folder_position();
@@ -1766,6 +1784,7 @@ impl eframe::App for RawBlowApp {
         // AI 컬링(#50)은 백그라운드 비차단 — 모달과 무관하게 매 프레임 진행률을 펌프하고
         // 완료 시 결과를 적용한다(좌측 레일 버튼이 프로그레스바로 표시).
         self.pump_ai_cull(ctx);
+        self.pump_taste_train(ctx);
 
         // 탐색기/Finder에서 폴더(또는 파일)를 창에 끌어다 놓으면 그 폴더를 연다(#42).
         self.handle_drops(ctx);

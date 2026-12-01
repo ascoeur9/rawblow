@@ -49,6 +49,19 @@ pub fn trf(lang: Lang, ko: &'static str, args: &[&str]) -> String {
 /// 서식 템플릿 (en, ja) 룩업. 플레이스홀더 개수·종류는 한국어 원문과 동일하게 유지된다.
 fn fmt_lookup(ko: &str) -> Option<(&'static str, &'static str)> {
     Some(match ko {
+        "1단계 Centroid · 긍정 {}" => ("Stage 1 centroid · {} positive", "段階1 セントロイド · 好み {}枚"),
+        "2단계 선형 헤드 · 긍정 {} · 부정 {}" => ("Stage 2 linear model · {} positive · {} negative", "段階2 線形モデル · 好み {}枚 · 好みでない {}枚"),
+        "취향 학습 실패 · {}" => ("Taste training failed · {}", "好みの学習に失敗 · {}"),
+        "{} · 학습 {}장 · 미선택 {}장 · 건너뜀 {}장" => ("{} · {} labeled · {} unselected · {} skipped", "{} · 評価済み {}枚 · 未選択 {}枚 · スキップ {}枚"),
+        "취향 초기화 실패 · {}" => ("Taste reset failed · {}", "学習データのリセットに失敗 · {}"),
+        "임베딩 모델 없음 — models/{} 필요" => ("Missing embedding model — add models/{}", "埋め込みモデルがありません — models/{} が必要です"),
+        "학습 중 {} / {}" => ("Training {} / {}", "学習中 {} / {}"),
+        "취향 {} · 종합 점수 미달 ({} < {})" => ("Taste {} · combined score below threshold ({} < {})", "好み {} · 総合スコアが基準未満（{} < {}）"),
+        "취향 {} · 종합 {} (기준 {})" => ("Taste {} · combined {} (threshold {})", "好み {} · 総合 {}（基準 {}）"),
+        "취향 {} · 종합 {}" => ("Taste {} · combined {}", "好み {} · 総合 {}"),
+        "취향 점수 없음 · 기술 점수 {} (기준 {})" => ("No taste score · technical score {} (threshold {})", "好みのスコアなし · 技術スコア {}（基準 {}）"),
+        "취향 점수 없음 · 기술 점수 {}" => ("No taste score · technical score {}", "好みのスコアなし · 技術スコア {}"),
+        "종합 순위 {}위 (상위 {}장 유지)" => ("Combined rank #{} (keep top {})", "総合順位 {}位（上位 {}枚を残す）"),
         "{} 항목 로드" => ("Loaded {} items", "{} 項目を読み込み"),
         // 설정 「LUT 폴더」 설명(#125 후속).
         ".cube {}개" => (".cube files: {}", ".cube {}個"),
@@ -181,6 +194,25 @@ pub fn detect_os_lang() -> Lang {
 /// (en, ja) 번역 룩업. 표는 Opus 번역(#30) 기반. 서식 문자열은 호출부 match로 처리하므로 제외.
 fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
     Some(match ko {
+        "내 취향 AI" => ("My taste AI", "好みを学習するAI"),
+        "이 빌드에서는 저장된 임베딩만 학습할 수 있습니다" => ("This build can train only from cached embeddings", "このビルドでは保存済みの埋め込みだけを使って学習できます"),
+        "미학습" => ("Untrained", "未学習"),
+        "콜드스타트 준비됨" => ("Ready with starter model", "初期モデルで使用可能"),
+        " (장르 분리)" => (" (genre-specific)", "（ジャンル別）"),
+        "학습 작업이 중단되었습니다" => ("Training stopped unexpectedly", "学習が中断されました"),
+        "학습을 취소했습니다" => ("Training canceled", "学習をキャンセルしました"),
+        "취향을 초기화했습니다" => ("Taste model reset", "好みの学習データをリセットしました"),
+        "셀렉한 파일 학습하기" => ("Learn from selections", "選んだ写真から学習"),
+        "폴더 컬링 완료" => ("Folder culling complete", "フォルダーの選別が完了"),
+        "미선택 사진도 약한 비선호로 함께 학습합니다" => ("Treat unselected photos as weak negative examples", "未選択の写真も、好みにやや合わない例として学習します"),
+        "이전에 완료한 폴더입니다" => ("This folder was previously marked complete", "このフォルダーは以前に完了として記録されています"),
+        "다시 눌러 초기화" => ("Click again to reset", "もう一度押してリセット"),
+        "취향 초기화" => ("Reset taste model", "好みの学習をリセット"),
+        "취향 비중" => ("Taste weight", "好みの比重"),
+        "반감기 (일)" => ("Half-life (days)", "半減期（日）"),
+        "0=전체 기억" => ("0 = no decay", "0＝減衰なし"),
+        "장르별 헤드 분리" => ("Learn separate models by genre", "ジャンル別に学習"),
+        "취향 점수를 계산하지 못했습니다" => ("Couldn’t calculate taste scores", "好みのスコアを計算できませんでした"),
         "사진 셀렉 뷰어" => ("Photo Culling Viewer", "写真セレクトビューア"),
         // #91 AI 컬링 판정 근거
         "AI 제안: 좋음" => ("AI suggestion: Good", "AI 提案: 良い"),
