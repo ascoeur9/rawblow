@@ -865,6 +865,20 @@ impl RawBlowApp {
                         }
                     }
 
+                    if LIGHTROOM_UI_ENABLED {
+                        ui.add_space(8.0);
+                        let button = egui::Button::new(
+                            egui::RichText::new(tr(lang, "Lightroom으로")).font(prop(12.0)).color(theme::INK2),
+                        ).fill(theme::BG3).stroke(Stroke::NONE).rounding(6.0)
+                            .min_size(Vec2::new(ui.available_width(), 32.0));
+                        if ui.add_enabled(!self.items.is_empty(), button)
+                            .on_hover_text(tr(lang, "선택한 사진을 원본 경로 그대로 Lightroom Classic으로 보냅니다"))
+                            .clicked()
+                        {
+                            self.send_current_to_lightroom();
+                        }
+                    }
+
                     // AI 컬링(#50): 정리 버튼 **바로 위**(bottom_up이라 코드상 뒤가 위). 강조색 테두리로
                     // 일반 '정리'와 구분. 항목이 있을 때만 활성. 진행 중에는 버튼이 프로그레스바로 바뀌고
                     // 클릭하면 취소 확인창을 띄운다.

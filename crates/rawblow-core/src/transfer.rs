@@ -92,6 +92,8 @@ pub struct TransferReport {
     pub failed: Vec<(PathBuf, String)>,
     /// (원래 파일명 → 변경된 파일명)
     pub renamed: Vec<(String, String)>,
+    /// 실제로 전송되었거나 이미 대상 폴더에 있던 최종 파일 경로·라벨·별점 목록(Lightroom 연동 등).
+    pub outputs: Vec<(PathBuf, Label, u8)>,
     pub bytes: u64,
     /// 사용자가 진행 중 취소해 도중에 멈췄으면 true(#35). 이미 옮긴 파일은 그대로 둔다.
     pub canceled: bool,
@@ -386,6 +388,7 @@ pub fn execute_with_progress(
             // 이미 대상 폴더에 같은 이름으로 있으면 그대로 둔다(나누기 모드 기본 dest = 원본 폴더,
             // 재귀 스캔 재실행). 보내면 복사는 `_001` 중복본, 이동은 제자리 리네임이 된다.
             if out_name == file_name && src.parent().is_some_and(|p| crate::config::same_folder(p, &target_dir)) {
+                report.outputs.push((src.clone(), e.label, e.stars));
                 report.in_place += 1;
                 progress.done += 1;
                 continue;
@@ -415,6 +418,7 @@ pub fn execute_with_progress(
 
             match result {
                 Ok(()) => {
+                    report.outputs.push((dst, e.label, e.stars));
                     report.transferred += 1;
                     report.bytes += size;
                     match kind_of(&src) {
@@ -629,6 +633,44 @@ pub fn match_indices(entries: &[Entry], terms: &[String], mode: MatchMode) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outputs_include_only_final_transferred_and_in_place_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let source = tmp.path().join("camera.NEF");
+        let kept = dest.join("keep.JPG");
+        for path in [&source, &kept, &dest.join("A1.NEF")] {
+            std::fs::write(path, b"photo").unwrap();
+        }
+        let mut camera = Entry::from_members("camera".into(), vec![source]);
+        camera.label = Label::Pick;
+        camera.stars = 5;
+        let entries = [
+            camera,
+            Entry::from_members("keep".into(), vec![kept.clone()]),
+            Entry::from_members("missing".into(), vec![tmp.path().join("missing.JPG")]),
+        ];
+        let mut req = TransferRequest {
+            entries: &entries, labels: vec![Label::Pick, Label::Unrated], stars: vec![],
+            tags: vec![], action: Action::Copy, companions: Companions::Both, dest: dest.clone(),
+            split: TransferSplit::None, conflict: ConflictPolicy::AutoIncrement,
+            rename: Some(RenameRule { template: "{gradeseq}".into(), numbering: Numbering::GradeGrouped }),
+        };
+        let report = execute(&req);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.in_place, 1);
+        assert_eq!(report.outputs, vec![
+            (dest.join("A1_001.NEF"), Label::Pick, 5),
+            (kept.clone(), Label::Unrated, 0),
+        ]);
+
+        req.conflict = ConflictPolicy::Skip;
+        let report = execute(&req);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outputs, vec![(kept, Label::Unrated, 0)]);
+    }
 
     #[test]
     fn copy_then_remove_moves_content() {

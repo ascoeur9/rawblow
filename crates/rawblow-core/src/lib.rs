@@ -18,6 +18,7 @@ pub mod fsio;
 pub mod guides;
 pub mod heif;
 pub mod heif_index;
+pub mod lightroom;
 pub mod lut;
 pub mod meta;
 pub mod model;

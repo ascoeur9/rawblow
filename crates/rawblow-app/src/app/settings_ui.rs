@@ -16,6 +16,22 @@ pub(super) const SETTINGS_SECTION_STROKE: Color32 = theme::LINE2;
 pub(super) const SETTINGS_ACTION_FILL: Color32 = theme::BG3;
 pub(super) const SETTINGS_ACTION_STROKE: Color32 = theme::LINE2;
 
+fn find_lightroom_plugin_dir() -> Option<PathBuf> {
+    let bundled = "lightroom-plugin/rawblow.lrplugin";
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for relative in [bundled, "../Resources/rawblow.lrplugin", "rawblow.lrplugin"] {
+                let dir = parent.join(relative);
+                if dir.is_dir() {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    let dir = std::env::current_dir().ok()?.join(bundled);
+    dir.is_dir().then_some(dir)
+}
+
 const SETTINGS_COL_W: f32 = 920.0;
 
 /// 단축키 「바꾸기」를 누르고 키를 기다리는 동작(egui 임시 데이터, #123).
@@ -1207,6 +1223,31 @@ impl RawBlowApp {
                             reveal_in_file_manager(&cache_path);
                         }
                     });
+
+                    if LIGHTROOM_UI_ENABLED {
+                        settings_section_panel(ui, tr(lang, "Lightroom Classic 연동"), |ui| {
+                            settings_section_note(ui, tr(lang, "Lightroom Classic 플러그인 관리자에서 rawblow.lrplugin 폴더를 한 번 추가하세요."));
+                            settings_field_row(ui, SIcon::Folder, tr(lang, "플러그인"), None, |ui| {
+                                if settings_action_btn(ui, tr(lang, "플러그인 폴더 열기")).clicked() {
+                                    if let Some(dir) = find_lightroom_plugin_dir() {
+                                        reveal_in_file_manager(&dir);
+                                    } else {
+                                        open_url("https://github.com/ascoeur9/rawblow/tree/main/lightroom-plugin");
+                                    }
+                                }
+                            });
+                            settings_inner_rule(ui);
+                            settings_field_row(ui, SIcon::Folder, tr(lang, "작업 큐 폴더"), None, |ui| {
+                                if settings_action_btn(ui, tr(lang, "큐 폴더 열기")).clicked() {
+                                    let dir = rawblow_core::lightroom::queue_dir();
+                                    match std::fs::create_dir_all(&dir) {
+                                        Ok(()) => reveal_in_file_manager(&dir),
+                                        Err(err) => self.toast_info(trf(lang, "큐 폴더를 열 수 없습니다: {}", &[&err.to_string()])),
+                                    }
+                                }
+                            });
+                        });
+                    }
 
                     // ── RESET (#69): 모든 설정을 기본값으로 — 2단 인라인 확인(모달 없이) ──
                     settings_section_panel(ui, tr(lang, "초기화"), |ui| {

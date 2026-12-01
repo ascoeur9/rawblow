@@ -277,6 +277,7 @@ pub struct RawBlowApp {
     // 진행 중인 백그라운드 파일 작업(전송/정리)의 프로그레스바 상태(#35).
     progress: Option<ProgressJob>,
     result: Option<TransferReport>,
+    lr_result: Option<Result<usize, String>>,
     // 결과 모달이 전송이 아니라 폴더 정리 작업의 결과인지(#63): 제목을 "정리 완료"로 바꾸는 데 쓴다.
     result_organize: bool,
     show_settings: bool,
@@ -531,6 +532,7 @@ impl RawBlowApp {
             model_dl: None,
             progress: None,
             result: None,
+            lr_result: None,
             result_organize: false,
             show_settings: false,
             settings_reset_armed: false,
@@ -756,6 +758,7 @@ impl RawBlowApp {
             model_dl: None,
             progress: None,
             result: None,
+            lr_result: None,
             result_organize: false,
             show_settings: true,
             settings_reset_armed: false,

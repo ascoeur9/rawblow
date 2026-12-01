@@ -72,6 +72,10 @@ fn fmt_lookup(ko: &str) -> Option<(&'static str, &'static str)> {
         "유사 사진 {}장 중 {}위 (상위 {}장 유지)" => ("{} similar shots: ranked #{} (top {} kept)", "類似写真 {}枚中 {}位 (上位 {}枚を残す)"),
         "AI 선명도 미달 ({} < {})" => ("AI sharpness below threshold ({} < {})", "AI シャープネス不足 ({} < {})"),
         "AI 선명도 {} (기준 {})" => ("AI sharpness {} (threshold {})", "AI シャープネス {} (基準 {})"),
+        "Lightroom Classic으로 {}장 전달됨" => ("{} photos sent to Lightroom Classic", "Lightroom Classic に {} 枚送信しました"),
+        "Lightroom Classic으로 {}장 보냈습니다" => ("Sent {} photos to Lightroom Classic", "Lightroom Classic に {} 枚送信しました"),
+        "Lightroom Classic 전달 실패: {}" => ("Could not send to Lightroom Classic: {}", "Lightroom Classic に送信できませんでした: {}"),
+        "큐 폴더를 열 수 없습니다: {}" => ("Could not open the queue folder: {}", "キューフォルダーを開けませんでした: {}"),
         "✓ {} 파일 전송 · {} 리네임 · {} 실패" => (
             "✓ {} files transferred · {} renamed · {} failed",
             "✓ {} ファイル転送 · {} リネーム · {} 失敗",
@@ -774,6 +778,26 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
         "라벨" => ("LABELS", "ラベル"),
         "색 태그 이름" => ("COLOR TAGS", "カラータグ"), // 설정 캡션용(전송의 "컬러 태그 기준"과 별개).
         "캐시" => ("CACHE", "キャッシュ"),
+        "Lightroom Classic으로 보내기" => ("Send to Lightroom Classic", "Lightroom Classic に送る"),
+        "전송 완료 후 Lightroom Classic 카탈로그에 깃발·별점과 함께 추가합니다 (플러그인 필요)" => (
+            "After transfer, add photos to the Lightroom Classic catalog with their flags and ratings (plug-in required)",
+            "転送後、フラグとレーティングを付けて Lightroom Classic のカタログに追加します（プラグインが必要です）",
+        ),
+        "Lightroom으로 보낼 대상 사진이 없습니다" => ("No photos to send to Lightroom", "Lightroom に送る写真がありません"),
+        "Lightroom으로" => ("Send to Lightroom", "Lightroom に送る"),
+        "선택한 사진을 원본 경로 그대로 Lightroom Classic으로 보냅니다" => (
+            "Send selected photos to Lightroom Classic from their current locations",
+            "選択した写真を元の場所のまま Lightroom Classic に送ります",
+        ),
+        "Lightroom Classic 연동" => ("Lightroom Classic integration", "Lightroom Classic 連携"),
+        "Lightroom Classic 플러그인 관리자에서 rawblow.lrplugin 폴더를 한 번 추가하세요." => (
+            "In Lightroom Classic’s Plug-in Manager, add the rawblow.lrplugin folder once.",
+            "Lightroom Classic のプラグインマネージャーで、初回のみ rawblow.lrplugin フォルダーを追加してください。",
+        ),
+        "플러그인" => ("Plug-in", "プラグイン"),
+        "플러그인 폴더 열기" => ("Open plug-in folder", "プラグインフォルダーを開く"),
+        "작업 큐 폴더" => ("Job queue folder", "ジョブキューフォルダー"),
+        "큐 폴더 열기" => ("Open queue folder", "キューフォルダーを開く"),
         "초기화" => ("RESET", "リセット"), // 기존 "복원"(Reset, 버튼)과 별개 키(섹션 캡션용).
         "정보" => ("ABOUT", "情報"),
         "폴더" => ("FOLDER", "フォルダ"),

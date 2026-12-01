@@ -3,6 +3,20 @@
 
 use super::*;
 use std::path::Path;
+use rawblow_core::lightroom::{self, LrJobEntry};
+
+pub(super) const LIGHTROOM_UI_ENABLED: bool = lightroom::is_supported_platform();
+
+fn dispatch_lightroom_job_in(dir: &Path, entries: &[LrJobEntry]) -> Result<String, String> {
+    let path = lightroom::write_job_in(dir, entries)?;
+    lightroom::bridge_url(&path)
+}
+
+fn send_lightroom_job(entries: &[LrJobEntry]) -> Result<usize, String> {
+    let url = dispatch_lightroom_job_in(&lightroom::queue_dir(), entries)?;
+    open_url(&url);
+    Ok(entries.len())
+}
 
 // 리네임 모드(#26)는 마지막 사용 옵션 저장(#57)을 위해 core config로 이동.
 use rawblow_core::config::{
@@ -33,6 +47,7 @@ pub(super) struct TransferDialogState {
     /// 전송 대상 범위(#68): true=전체 items, false=현재 필터(라벨·별점·태그 AND) 통과분만.
     /// #57 방식으로 저장·복원(기본 전체). AI 컬링의 scope_all과 같은 개념.
     scope_all: bool,
+    send_to_lightroom: bool,
     /// Move 원본 이동 확인 오버레이 표시 여부(#63). 세션 한정 UI 상태 — 저장하지 않는다
     /// (to_defaults에 넣지 않으므로 #57 기본값 복원 대상이 아님).
     confirm_move: bool,
@@ -55,6 +70,7 @@ impl TransferDialogState {
             rename_template: d.rename_template.clone(),
             rename_numbering: d.rename_numbering,
             scope_all: d.scope_all,
+            send_to_lightroom: d.send_to_lightroom,
             confirm_move: false, // 확인 오버레이는 항상 닫힌 상태로 시작(비저장, #63).
         }
     }
@@ -73,7 +89,23 @@ impl TransferDialogState {
             rename_template: self.rename_template.clone(),
             rename_numbering: self.rename_numbering,
             scope_all: self.scope_all,
+            send_to_lightroom: self.send_to_lightroom,
             ..Default::default()
+        }
+    }
+
+    fn request<'a>(&self, entries: &'a [Entry], dest: PathBuf) -> TransferRequest<'a> {
+        TransferRequest {
+            entries,
+            labels: self.labels.clone(),
+            stars: self.stars.clone(),
+            tags: self.tags.clone(),
+            action: self.action,
+            companions: self.companions,
+            dest,
+            split: self.split,
+            conflict: self.conflict,
+            rename: self.rename_rule(),
         }
     }
 
@@ -179,6 +211,7 @@ pub(super) struct ProgressJob {
     dest: Option<PathBuf>,
     /// 이 작업이 폴더 정리(true)인지 전송(false)인지(#63). 결과창 제목 분리에 쓴다.
     organize: bool,
+    send_to_lightroom: bool,
 }
 
 impl RawBlowApp {
@@ -227,6 +260,40 @@ impl RawBlowApp {
         } else {
             self.filtered().into_iter().map(|r| self.items[r].entry.clone()).collect()
         }
+    }
+
+    fn build_in_place_lightroom_entries(&self) -> Vec<LrJobEntry> {
+        let defaults = &self.cfg.transfer_defaults;
+        let planned = if self.selected.is_empty() {
+            let entries = self.scoped_transfer_entries(defaults.scope_all);
+            let state = TransferDialogState::from_defaults(defaults);
+            transfer::plan(&state.request(&entries, PathBuf::new()))
+        } else {
+            let mut planned = Vec::new();
+            for (index, item) in self.items.iter().enumerate() {
+                if self.selected.contains(&index) {
+                    let e = &item.entry;
+                    for path in transfer::select_members(e, defaults.companions) {
+                        planned.push((path.clone(), e.label, e.stars));
+                    }
+                }
+            }
+            planned
+        };
+        lightroom::entries_from_planned(&planned)
+    }
+
+    pub(super) fn send_current_to_lightroom(&mut self) {
+        let entries = self.build_in_place_lightroom_entries();
+        let message = if entries.is_empty() {
+            tr(self.lang, "Lightroom으로 보낼 대상 사진이 없습니다").to_owned()
+        } else {
+            match send_lightroom_job(&entries) {
+                Ok(n) => trf(self.lang, "Lightroom Classic으로 {}장 보냈습니다", &[&n.to_string()]),
+                Err(err) => trf(self.lang, "Lightroom Classic 전달 실패: {}", &[&err]),
+            }
+        };
+        self.toast_info(message);
     }
 
     // ── 전송 다이얼로그 ──────────────────────────────────
@@ -292,18 +359,7 @@ impl RawBlowApp {
         // 문자열이 바뀐 프레임에만 디스크를 본다(메모) — 플랜·열린 폴더 검사 모두 이 값.
         let dest_path = st.preview_dest();
         // 미리보기 계획(footer 통계). entries는 위에서 스코프 기준으로 구성됨(#68).
-        let plan = transfer::plan(&TransferRequest {
-            entries: &entries,
-            labels: st.labels.clone(),
-            stars: st.stars.clone(),
-            tags: st.tags.clone(),
-            action: st.action,
-            companions: st.companions,
-            dest: dest_path.clone(),
-            split: st.split,
-            conflict: st.conflict,
-            rename: st.rename_rule(),
-        });
+        let plan = transfer::plan(&st.request(&entries, dest_path.clone()));
         let raw_n = plan.iter().filter(|(p, _, _)| rawblow_core::model::kind_of(p) == Some(rawblow_core::model::Kind::Raw)).count();
         let img_n = plan.len().saturating_sub(raw_n);
         let dest_blocked = dest_is_open_folder(
@@ -535,6 +591,11 @@ impl RawBlowApp {
                                 }
                                 ui.add_space(16.0);
 
+                                if LIGHTROOM_UI_ENABLED {
+                                    ui.checkbox(&mut st.send_to_lightroom, tr(lang, "Lightroom Classic으로 보내기"))
+                                        .on_hover_text(tr(lang, "전송 완료 후 Lightroom Classic 카탈로그에 깃발·별점과 함께 추가합니다 (플러그인 필요)"));
+                                    ui.add_space(16.0);
+                                }
                                 section_label(ui, tr(lang, "이름 충돌 시"));
                                 let conf_sel = if st.conflict == ConflictPolicy::AutoIncrement { 0 } else { 1 };
                                 if let Some(i) = segmented(ui, &[(tr(lang, "자동 일련번호"), tr(lang, "_001 접미")), (tr(lang, "건너뛰기"), tr(lang, "기존 유지"))], conf_sel) {
@@ -570,18 +631,7 @@ impl RawBlowApp {
                                     ui.label(egui::RichText::new("{seq} {seq:03} {grade} {gradeseq} {stars} {label} {tag} {orig}").font(mono(9.0)).color(theme::INK4));
                                 }
                                 if st.rename_mode != RenameMode::Off {
-                                    let preview_req = TransferRequest {
-                                        entries: &entries,
-                                        labels: st.labels.clone(),
-                                        stars: st.stars.clone(),
-                                        tags: st.tags.clone(),
-                                        action: st.action,
-                                        companions: st.companions,
-                                        dest: PathBuf::new(),
-                                        split: st.split,
-                                        conflict: st.conflict,
-                                        rename: st.rename_rule(),
-                                    };
+                                    let preview_req = st.request(&entries, PathBuf::new());
                                     let pv = transfer::rename_preview(&preview_req, 4);
                                     ui.add_space(6.0);
                                     if pv.is_empty() {
@@ -733,32 +783,15 @@ impl RawBlowApp {
         let _ = config::save(&self.cfg);
         // 플랜(미리보기)과 동일한 스코프로 엔트리를 구성 — 보여준 것만 정확히 전송한다(#68).
         let entries = self.scoped_transfer_entries(st.scope_all);
-        let labels = st.labels.clone();
-        let stars = st.stars.clone();
-        let tags = st.tags.clone();
+        let state = st.clone();
         let action = st.action;
-        let companions = st.companions;
-        let split = st.split;
-        let conflict = st.conflict;
-        let rename = st.rename_rule();
 
         let (tx, rx) = crossbeam_channel::unbounded::<JobMsg>();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_t = cancel.clone();
         let dest_t = dest.clone();
         std::thread::spawn(move || {
-            let req = TransferRequest {
-                entries: &entries,
-                labels,
-                stars,
-                tags,
-                action,
-                companions,
-                dest: dest_t,
-                split,
-                conflict,
-                rename,
-            };
+            let req = state.request(&entries, dest_t);
             let mut on = |p: &Progress| {
                 let _ = tx.send(JobMsg::Progress(p.clone()));
                 !cancel_t.load(Ordering::Relaxed)
@@ -778,6 +811,7 @@ impl RawBlowApp {
             reopen,
             dest: Some(dest),
             organize: false,
+            send_to_lightroom: LIGHTROOM_UI_ENABLED && st.send_to_lightroom,
         });
     }
 
@@ -836,6 +870,7 @@ impl RawBlowApp {
             reopen,
             dest: Some(dest),
             organize: true,
+            send_to_lightroom: false,
         });
     }
 
@@ -884,6 +919,8 @@ impl RawBlowApp {
                 }
                 None => {}
             }
+            self.lr_result = (job.send_to_lightroom && !report.canceled && !report.outputs.is_empty())
+                .then(|| send_lightroom_job(&lightroom::entries_from_planned(&report.outputs)));
             self.last_dest = dest;
             self.result_organize = job.organize; // 결과창 제목 분리(전송/정리)(#63).
             self.result = Some(report);
@@ -898,6 +935,7 @@ impl RawBlowApp {
                 ..Default::default()
             };
             self.result_organize = job.organize;
+            self.lr_result = None;
             self.last_dest = job.dest.clone();
             self.result = Some(report);
             return;
@@ -974,7 +1012,7 @@ impl RawBlowApp {
 
     pub(super) fn ui_transfer_result(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
-        let report = self.result.clone().unwrap();
+        let report = self.result.as_ref().unwrap();
         let mut close = false;
         let mut open_dest = false;
 
@@ -1008,6 +1046,13 @@ impl RawBlowApp {
                 ui.label(egui::RichText::new(trf(lang, "✓ {} 파일 전송 · {} 리네임 · {} 실패", &[&report.transferred.to_string(), &report.renamed.len().to_string(), &report.failed.len().to_string()])).font(prop(13.0)).color(theme::OK));
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(trf(lang, "RAW {} · 이미지 {} · {:.1} MB", &[&report.raw_count.to_string(), &report.image_count.to_string(), &format!("{:.1}", report.bytes as f64 / 1_048_576.0)])).font(mono(11.0)).color(theme::INK2));
+                if let Some(result) = &self.lr_result {
+                    let (message, color) = match result {
+                        Ok(n) => (trf(lang, "Lightroom Classic으로 {}장 전달됨", &[&n.to_string()]), theme::OK),
+                        Err(err) => (trf(lang, "Lightroom Classic 전달 실패: {}", &[err]), theme::WARN),
+                    };
+                    ui.colored_label(color, message);
+                }
                 // 동명 파일 존재로 건너뛴 수(#63): 조용히 사라지지 않게 명시한다.
                 if report.skipped > 0 {
                     ui.add_space(4.0);
@@ -1067,11 +1112,10 @@ impl RawBlowApp {
                     reveal_in_file_manager(&dest);
                 }
             }
-            self.result = None;
-            return;
         }
-        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if open_dest || close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.result = None;
+            self.lr_result = None;
         }
     }
 
@@ -1278,6 +1322,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lightroom_selection_precedes_scope_and_grade_criteria() {
+        let mut app = crate::app::tests::filter_app(4);
+        app.items[1].entry.stars = 4;
+        app.cfg.transfer_defaults.stars = vec![4];
+        app.apply_label_filter(Filter::Pick);
+        let expected = |idx: usize| app.items[idx].entry.display.clone();
+        let paths: Vec<_> = (0..4).map(expected).collect();
+        let targets = |app: &RawBlowApp| app.build_in_place_lightroom_entries()
+            .into_iter().map(|e| e.path).collect::<Vec<_>>();
+
+        assert_eq!(targets(&app), [paths[0].clone(), paths[1].clone(), paths[3].clone()]);
+        app.cfg.transfer_defaults.scope_all = false;
+        assert_eq!(targets(&app), [paths[0].clone(), paths[3].clone()]);
+        app.apply_label_filter(Filter::All);
+        app.selected.extend([2, 1]);
+        assert_eq!(targets(&app), paths[1..=2]);
+        app.cfg.transfer_defaults.companions = Companions::RawOnly;
+        assert!(targets(&app).is_empty());
+    }
+
+    #[test]
+    fn lightroom_dispatch_writes_job_and_returns_bridge_url() {
+        let dir = std::env::temp_dir().join(format!("rawblow lr+queue-{}", std::process::id()));
+        let entries = [LrJobEntry { path: "original.NEF".into(), label: Label::Pick, stars: 5 }];
+        let url = dispatch_lightroom_job_in(&dir, &entries).unwrap();
+        let files: Vec<_> = dir.read_dir().unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].extension().unwrap(), "rblr");
+        assert_eq!(url, lightroom::bridge_url(&files[0]).unwrap());
+        assert!(url.starts_with("lightroom://net.rawblow.bridge?job="));
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "rawblow-lr 1\nflag=1 rating=5 path=original.NEF\n");
+        std::fs::remove_file(&files[0]).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn rename_rule_off_is_none() {
         // 원본 유지 모드는 리네임 규칙 없음.
         let st = TransferDialogState { rename_mode: RenameMode::Off, ..Default::default() };
@@ -1335,6 +1415,7 @@ mod tests {
         // #57: 옵션은 저장·복원되지만 dest(폴더 종속)는 매번 새로 제안하므로 저장하지 않는다.
         let st = TransferDialogState {
             action: Action::Move,
+            send_to_lightroom: true,
             split: TransferSplit::Tag,
             rename_mode: RenameMode::Custom,
             rename_template: "{orig}_pick".into(),
@@ -1349,6 +1430,7 @@ mod tests {
         assert_eq!(st2.rename_mode, RenameMode::Custom);
         assert_eq!(st2.rename_template, "{orig}_pick");
         assert_eq!(st2.rename_numbering, Numbering::Order);
+        assert!(st2.send_to_lightroom);
         assert!(!st2.scope_all); // 전송 범위도 저장·복원(#68)
         assert!(st2.dest.is_empty()); // dest는 복원 대상 아님
     }

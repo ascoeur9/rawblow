@@ -550,6 +550,7 @@ pub enum RenameMode {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct TransferDefaults {
+    pub send_to_lightroom: bool,
     pub labels: Vec<crate::model::Label>,
     pub stars: Vec<u8>,
     pub tags: Vec<crate::model::ColorTag>,
@@ -574,6 +575,7 @@ pub struct TransferDefaults {
 impl Default for TransferDefaults {
     fn default() -> Self {
         TransferDefaults {
+            send_to_lightroom: false,
             labels: vec![crate::model::Label::Pick],
             stars: Vec::new(),
             tags: Vec::new(),
@@ -924,6 +926,15 @@ fn save_to(path: &Path, config: &Config) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lightroom_transfer_default_roundtrip() {
+        let mut defaults: TransferDefaults = serde_json::from_str("{}").unwrap();
+        assert!(!defaults.send_to_lightroom);
+        defaults.send_to_lightroom = true;
+        let saved = serde_json::to_string(&defaults).unwrap();
+        assert!(serde_json::from_str::<TransferDefaults>(&saved).unwrap().send_to_lightroom);
+    }
 
     #[test]
     fn old_config_has_no_lut_dir() {
