@@ -637,8 +637,13 @@ fn settings_tag_name_row(
 impl RawBlowApp {
     pub(super) fn ui_settings(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
-        // 재지정 대기 중이면 위젯보다 먼저 키를 가져간다. Esc는 대기를 취소하고 설정은 닫지 않는다.
-        self.poll_shortcut_rebind(ctx, lang);
+        // 포인터가 입력칸에 포커스를 주는 프레임에는 위젯이 키도 함께 받게 한다.
+        let rebind_id = egui::Id::new(SHORTCUT_REBIND_ID);
+        if ctx.wants_keyboard_input() {
+            ctx.data_mut(|d| d.remove::<ShortcutAction>(rebind_id));
+        } else if !ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released()) {
+            self.poll_shortcut_rebind(ctx, lang);
+        }
         // 돌아가기(버튼·Esc 공통)와 기본값 복원은 플래그로 모아 패널을 그린 뒤 한 곳에서 실행한다 —
         // 버튼과 Esc가 서로 다른 동작으로 어긋나지 않게(#69).
         let mut go_back = false;
@@ -784,7 +789,7 @@ impl RawBlowApp {
                             SIcon::Exif,
                             "EXIF",
                             &mut self.cfg.show_exif,
-                            tr(lang, "사진 위에 EXIF를 표시합니다. I 키로 켜고 끕니다."),
+                            tr(lang, "사진 위에 EXIF를 표시합니다."),
                         ) {
                             self.persist_cfg();
                         }
@@ -794,7 +799,7 @@ impl RawBlowApp {
                             SIcon::Hist,
                             tr(lang, "히스토그램"),
                             &mut self.cfg.show_histogram,
-                            tr(lang, "히스토그램을 표시합니다. H 키로 켜고 끕니다."),
+                            tr(lang, "히스토그램을 표시합니다."),
                         ) {
                             self.persist_cfg();
                         }
@@ -804,7 +809,7 @@ impl RawBlowApp {
                             SIcon::Map,
                             tr(lang, "미니 지도"),
                             &mut self.cfg.show_map,
-                            tr(lang, "촬영 위치를 미니 지도로 표시합니다. M 키로 켜고 끕니다."),
+                            tr(lang, "촬영 위치를 미니 지도로 표시합니다."),
                         ) {
                             self.show_map = self.cfg.show_map;
                             self.persist_cfg();
@@ -815,7 +820,7 @@ impl RawBlowApp {
                             SIcon::Af,
                             tr(lang, "AF 포인트"),
                             &mut self.cfg.show_af,
-                            tr(lang, "AF 포인트를 표시합니다. A 키로 켜고 끕니다."),
+                            tr(lang, "AF 포인트를 표시합니다."),
                         ) {
                             self.show_af = self.cfg.show_af;
                             self.persist_cfg();
@@ -1000,7 +1005,7 @@ impl RawBlowApp {
                     settings_section_panel(ui, tr(lang, "색 태그 이름"), |ui| {
                         settings_section_note(
                             ui,
-                            tr(lang, "색 태그의 이름을 정합니다. Shift+1~5로 태그를 붙입니다."),
+                            tr(lang, "색 태그의 이름을 정합니다."),
                         );
                         for (i, tag) in ColorTag::ALL.iter().enumerate() {
                             if i > 0 {
@@ -1272,6 +1277,9 @@ impl RawBlowApp {
                     }); // column
                 });
             });
+        if ctx.wants_keyboard_input() {
+            ctx.data_mut(|d| d.remove::<ShortcutAction>(rebind_id));
+        }
         // Esc = 돌아가기(#69). 라이센스 페이지가 떠 있으면 그 페이지가 Esc를 처리한다(실제로 licenses가
         // Some이면 ui_settings가 호출되지 않지만, 방어적으로 가드). has_modal이 전역 키를 막으므로 여기가
         // 설정 화면에서 Esc의 유일한 소비처다.
@@ -1301,7 +1309,7 @@ impl RawBlowApp {
             if self.cfg.look != prev_look {
                 self.look_changed(ctx);
             } else if self.cfg.adjust != prev_adjust {
-                self.note_adjust_changed(ctx);
+                self.note_adjust_changed(ctx, false);
             }
             // 라이브 미러 재동기화(설정 컨트롤이 하던 것과 동일하게).
             self.show_exif = self.cfg.show_exif;
@@ -1347,6 +1355,13 @@ impl RawBlowApp {
         if key == egui::Key::Escape && !modifiers.command && !modifiers.shift && !modifiers.alt {
             ctx.data_mut(|d| d.remove::<ShortcutAction>(id));
             return;
+        }
+        if key == egui::Key::Tab {
+            // egui는 프레임 시작에 Tab 이동을 예약한다. 대기 중 누른 Tab이 다음 입력칸으로 새지 않게 한다.
+            ctx.memory_mut(|m| {
+                m.interested_in_focus(id);
+                m.stop_text_input();
+            });
         }
         let Ok(bumped) = self.cfg.shortcuts.bind(action, chord_from_key(key, modifiers)) else {
             self.toast_info(tr(lang, "이 키는 바꿀 수 없습니다").to_string());
@@ -2361,6 +2376,23 @@ mod tests {
         let texts = qa.paint();
         assert!(texts.iter().any(|(t, _)| t == "히스토그램 키가 풀렸습니다"), "키가 풀렸다는 한 줄");
         assert!(same_line(&texts, shortcut_row(&texts, "히스토그램")).contains(&"없음"));
+    }
+
+    #[test]
+    fn settings_text_focus_cancels_rebinding_and_keeps_typed_text() {
+        let mut qa = SettingsQa::new();
+        let before = qa.app.cfg.shortcuts.clone();
+        qa.app.cfg.tag_names[0] = "tag".into();
+        qa.click_change_of("채택");
+        qa.click_exact("tag");
+        for (key, ch) in [(egui::Key::W, "w"), (egui::Key::O, "o"), (egui::Key::R, "r"), (egui::Key::K, "k")] {
+            qa.send(vec![egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }, egui::Event::Text(ch.into())]);
+        }
+        assert!(qa.app.cfg.tag_names[0].contains("work"));
+        assert_eq!(qa.app.cfg.shortcuts, before);
+        assert!(qa.ctx.data(|d| d.get_temp::<ShortcutAction>(egui::Id::new(SHORTCUT_REBIND_ID))).is_none());
     }
 
     /// 고정 키(Tab·⌘C 등)는 지정하지 않고 기존 안내를 띄운 채 키를 계속 기다린다.

@@ -439,10 +439,19 @@ impl RawBlowApp {
 
     /// 조정 슬라이더가 바뀐 뒤(#130). 값을 범위에 맞추고 설정에만 남긴 다음, 보관 중인 버퍼로 텍스처를 다시 만든다.
     /// 룩 캐시는 그대로 둔다(LUT 파일을 다시 읽지 않는다).
-    pub(super) fn note_adjust_changed(&mut self, ctx: &egui::Context) {
+    pub(super) fn note_adjust_changed(&mut self, ctx: &egui::Context, dragging: bool) {
         self.cfg.adjust = self.cfg.adjust.clamped();
-        self.persist_cfg();
         self.look_gen = self.look_gen.wrapping_add(1);
+        self.adjust_drag_pending = dragging;
+        if !dragging {
+            self.persist_cfg();
+        }
+        self.regrade_looks(ctx, 4);
+    }
+
+    pub(super) fn finish_adjust_drag(&mut self, ctx: &egui::Context) {
+        self.adjust_drag_pending = false;
+        self.persist_cfg();
         self.regrade_looks(ctx, 4);
     }
 
@@ -486,7 +495,7 @@ impl RawBlowApp {
         let held = !self.has_modal()
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| {
-                keys.iter().any(|c| {
+                !has_unsupported_macos_ctrl(i.modifiers) && keys.iter().any(|c| {
                     egui_key(&c.key).is_some_and(|k| i.key_down(k))
                         && i.modifiers.command == c.command
                         && i.modifiers.shift == c.shift
@@ -514,6 +523,12 @@ impl RawBlowApp {
 
     fn regrade_looks(&mut self, ctx: &egui::Context, budget: usize) {
         let cur = self.current_real();
+        if self.adjust_drag_pending {
+            if let Some(id) = cur.filter(|id| self.look_src.get(id).is_some_and(|s| s.graded != self.look_gen)) {
+                self.reupload_look(ctx, id);
+            }
+            return;
+        }
         let mut stale: Vec<usize> = self
             .look_src
             .iter()
@@ -538,8 +553,10 @@ impl RawBlowApp {
         let w = src.width;
         let h = src.height;
         let full = src.full;
-        let lut = self.cached_lut().cloned();
-        let pixels = rawblow_core::lut::display_rgba(&rgba, lut.as_ref(), compare);
+        let pixels = match self.cached_lut() {
+            Some(lut) if !compare => rawblow_core::lut::display_rgba(&rgba, Some(lut), false),
+            _ => rgba,
+        };
         let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &pixels);
         let handle = ctx.load_texture(format!("tex{id}"), color, egui::TextureOptions::LINEAR);
         self.cache.insert(id, handle, full);
@@ -685,7 +702,7 @@ mod tests {
             let pending = app.pending_preview.clone();
             let thumb_pending = app.pending_thumb.clone();
             app.cfg.adjust.exposure = 0.0;
-            app.note_adjust_changed(ctx);
+            app.note_adjust_changed(ctx, false);
             assert_eq!(app.pending_preview, pending);
             assert_eq!(app.pending_thumb, thumb_pending);
             assert_eq!(app.look_src.get(&3).map(|s| s.rgba.as_slice()), Some(rgba.as_slice()));
@@ -700,7 +717,7 @@ mod tests {
             app.cfg.adjust.exposure = 9.0;
             app.cfg.adjust.temperature = -4.0;
             app.cfg.adjust.grain = -1.0;
-            app.note_adjust_changed(ctx);
+            app.note_adjust_changed(ctx, false);
             assert_eq!(app.cfg.adjust.exposure, 2.0);
             assert_eq!(app.cfg.adjust.temperature, -1.0);
             assert_eq!(app.cfg.adjust.grain, 0.0);

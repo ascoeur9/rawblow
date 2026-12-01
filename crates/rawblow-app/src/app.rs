@@ -229,6 +229,8 @@ pub struct RawBlowApp {
     look_src: std::collections::HashMap<usize, LookSrc>,
     /// 룩·표시 조정(#130)이나 `\` 비교가 바뀐 세대.
     look_gen: u64,
+    /// 드래그 중인 조정값을 놓을 때 저장하고 이웃 텍스처에도 반영한다.
+    adjust_drag_pending: bool,
     /// `\`를 누르고 있는 동안 룩과 표시 조정(#130)을 끈다(#125).
     look_compare: bool,
     /// `(이름\n경로, 파싱된 LUT)`. 키가 같으면 파일을 다시 읽지 않는다.
@@ -501,6 +503,7 @@ impl RawBlowApp {
             histo: std::collections::HashMap::new(),
             look_src: std::collections::HashMap::new(),
             look_gen: 0,
+            adjust_drag_pending: false,
             look_compare: false,
             look_cache: None,
             lut_files: Vec::new(),
@@ -726,6 +729,7 @@ impl RawBlowApp {
             histo: std::collections::HashMap::new(),
             look_src: std::collections::HashMap::new(),
             look_gen: 0,
+            adjust_drag_pending: false,
             look_compare: false,
             look_cache: None,
             lut_files: Vec::new(),
@@ -1935,6 +1939,10 @@ impl RawBlowApp {
         } else {
             self.ui_shell(ctx);
         }
+        // 드래그 도중 그리드 등으로 전환하면 슬라이더가 해제 이벤트를 받지 못한다.
+        if self.adjust_drag_pending && ctx.dragged_id().is_none() {
+            self.finish_adjust_drag(ctx);
+        }
         let id = egui::Id::new(views::LOOK_MENU_ID);
         if !self.look_button_drawn && ctx.memory(|m| m.is_popup_open(id)) {
             ctx.memory_mut(|m| m.close_popup());
@@ -2055,6 +2063,9 @@ impl RawBlowApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
         // 룩 메뉴가 열려 있으면 Esc는 메뉴만 닫고(팝업이 직접 받는다) 휠로 사진을 넘기지 않는다.
         // input 클로저 안에서 memory를 읽지 않으려고 먼저 읽는다. any_popup_open은 쓰지 않는다 —
         // 다른 팝업(콤보 등)까지 Esc·휠을 막을 이유는 없다.
@@ -2069,6 +2080,9 @@ impl RawBlowApp {
                 let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else {
                     continue;
                 };
+                if has_unsupported_macos_ctrl(*modifiers) {
+                    continue;
+                }
                 match key {
                     // 그리드: ←/→ = ±1, ↑/↓ = ±한 행(cols). 단일뷰: 모두 ±1.
                     Key::ArrowRight => self.nav(1),

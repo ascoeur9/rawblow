@@ -541,15 +541,22 @@ fn copy_then_remove(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Windows: 읽기전용 속성 때문에 삭제가 거부된 파일을 속성 해제 후 1회 재시도(best-effort).
 /// Unix에선 파일 삭제가 파일 자체 권한과 무관(디렉토리 권한 문제)해 재시도가 무의미하다.
 #[cfg(windows)]
-// Windows에서 읽기전용 속성 해제는 의도된 동작(Unix의 world-writable 경고는 여기 무관).
-#[allow(clippy::permissions_set_readonly_false)]
 fn retry_remove_readonly(src: &Path) {
-    if let Ok(meta) = std::fs::metadata(src) {
-        let mut perm = meta.permissions();
-        perm.set_readonly(false);
-        if std::fs::set_permissions(src, perm).is_ok() {
-            let _ = std::fs::remove_file(src);
-        }
+    retry_remove_readonly_with(src, |path| std::fs::remove_file(path));
+}
+
+#[cfg(any(windows, test))]
+#[allow(clippy::permissions_set_readonly_false)] // Windows 파일 속성을 다룬다.
+fn retry_remove_readonly_with(src: &Path, remove: impl FnOnce(&Path) -> std::io::Result<()>) {
+    let Ok(meta) = std::fs::metadata(src) else { return };
+    let original = meta.permissions();
+    if !original.readonly() {
+        return;
+    }
+    let mut writable = original.clone();
+    writable.set_readonly(false);
+    if std::fs::set_permissions(src, writable).is_ok() && remove(src).is_err() {
+        let _ = std::fs::set_permissions(src, original);
     }
 }
 
@@ -628,6 +635,27 @@ pub fn match_indices(entries: &[Entry], terms: &[String], mode: MatchMode) -> Ve
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_removal_restores_readonly_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("protected.nef");
+        std::fs::write(&src, b"photo").unwrap();
+        let initial = std::fs::metadata(&src).unwrap().permissions();
+        let mut protected = initial.clone();
+        protected.set_readonly(true);
+        std::fs::set_permissions(&src, protected).unwrap();
+
+        let mut retried = false;
+        super::retry_remove_readonly_with(&src, |path| {
+            retried = true;
+            assert!(!path.metadata()?.permissions().readonly());
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(retried);
+        assert!(src.metadata().unwrap().permissions().readonly());
+        std::fs::set_permissions(src, initial).unwrap();
+    }
+
     use super::*;
 
     #[test]

@@ -3,9 +3,8 @@
 
 use super::*;
 
-fn adjust_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
+fn adjust_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> egui::Response {
     ui.add(egui::Slider::new(value, range).text(label).fixed_decimals(2))
-        .changed()
 }
 
 impl RawBlowApp {
@@ -467,20 +466,30 @@ impl RawBlowApp {
     pub(super) fn ui_adjust_bar(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
         let mut changed = false;
+        let mut dragging = false;
+        let mut stopped = false;
         egui::TopBottomPanel::top("adjust")
             .exact_height(40.0)
             .frame(egui::Frame::none().fill(theme::BG1).inner_margin(egui::Margin::symmetric(12.0, 6.0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().slider_width = 88.0;
-                    changed |= adjust_slider(ui, tr(lang, "노출"), &mut self.cfg.adjust.exposure, -2.0..=2.0);
-                    changed |= adjust_slider(ui, tr(lang, "색온도"), &mut self.cfg.adjust.temperature, -1.0..=1.0);
-                    changed |= adjust_slider(ui, tr(lang, "대비"), &mut self.cfg.adjust.contrast, -1.0..=1.0);
-                    changed |= adjust_slider(ui, tr(lang, "그레인"), &mut self.cfg.adjust.grain, 0.0..=1.0);
+                    for resp in [
+                        adjust_slider(ui, tr(lang, "노출"), &mut self.cfg.adjust.exposure, -2.0..=2.0),
+                        adjust_slider(ui, tr(lang, "색온도"), &mut self.cfg.adjust.temperature, -1.0..=1.0),
+                        adjust_slider(ui, tr(lang, "대비"), &mut self.cfg.adjust.contrast, -1.0..=1.0),
+                        adjust_slider(ui, tr(lang, "그레인"), &mut self.cfg.adjust.grain, 0.0..=1.0),
+                    ] {
+                        changed |= resp.changed();
+                        dragging |= resp.dragged();
+                        stopped |= resp.drag_stopped();
+                    }
                 });
             });
         if changed {
-            self.note_adjust_changed(ctx);
+            self.note_adjust_changed(ctx, dragging);
+        } else if stopped && self.adjust_drag_pending {
+            self.finish_adjust_drag(ctx);
         }
     }
 
@@ -3479,6 +3488,64 @@ mod tests {
         app.ui_screen(ctx);
     }
 
+    #[test]
+    fn editing_exposure_owns_digits_and_enter_until_focus_leaves() {
+        use egui::Key;
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        app.cfg.auto_advance = true;
+        for item in &mut app.items {
+            item.entry.label = Label::Unrated;
+        }
+        let texts = frame(&ctx, &mut app, vec![], keys_then_screen);
+        let field = find(&texts, "0.00")[0].center();
+        frame(&ctx, &mut app, click_at(field), keys_then_screen);
+        assert!(ctx.wants_keyboard_input());
+        for (digit, text) in [(Key::Num1, "1"), (Key::Period, "."), (Key::Num2, "2"), (Key::Num5, "5")] {
+            frame(&ctx, &mut app, vec![key(digit), egui::Event::Text(text.into())], keys_then_screen);
+        }
+        frame(&ctx, &mut app, vec![key(Key::Enter)], keys_then_screen);
+        assert_eq!(app.cfg.adjust.exposure, 1.25);
+        assert_eq!(app.index, 0);
+        assert!(app.items.iter().all(|i| i.entry.stars == 0 && i.entry.label == Label::Unrated));
+        assert!(app.transfer.is_none());
+        assert!(!ctx.wants_keyboard_input());
+        frame(&ctx, &mut app, vec![key(Key::Num1)], keys_then_screen);
+        assert_eq!(app.items[0].entry.stars, 1);
+        assert_eq!(app.index, 1);
+    }
+
+    #[test]
+    fn slider_drag_updates_current_preview_and_commits_neighbors_on_release() {
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        for id in 0..3 {
+            app.upload_look_preview(&ctx, id, &[128, 128, 128, 255], 1, 1, false, None);
+        }
+        let paint = |app: &mut RawBlowApp, ctx: &egui::Context| {
+            app.poll_look_compare(ctx);
+            app.ui_adjust_bar(ctx);
+        };
+        let texts = frame(&ctx, &mut app, vec![], paint);
+        let y = find(&texts, "0.00")[0].center().y;
+        let start = Pos2::new(50.0, y);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], paint);
+        let saves = RawBlowApp::settings_qa_persist_count();
+        let neighbor_gen = app.look_src[&1].graded;
+        for x in [65.0, 75.0, 85.0] {
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(Pos2::new(x, y))], paint);
+            assert_eq!(app.look_src[&0].graded, app.look_gen);
+            assert_ne!(app.look_gen, neighbor_gen);
+            assert_eq!(app.look_src[&1].graded, neighbor_gen);
+            assert_eq!(RawBlowApp::settings_qa_persist_count(), saves);
+        }
+        let final_value = app.cfg.adjust.exposure;
+        frame(&ctx, &mut app, vec![button(Pos2::new(85.0, y), false)], paint);
+        assert_eq!(app.cfg.adjust.exposure, final_value);
+        assert!(app.look_src.values().all(|s| s.graded == app.look_gen));
+        assert_eq!(RawBlowApp::settings_qa_persist_count(), saves + 1);
+    }
+
     /// 단일 보기에서 메뉴가 열린 채 Esc: 메뉴만 닫히고 보기·위치·배율은 그대로.
     /// F11: 전체화면에는 LUT 버튼이 없어 같은 프레임에 메뉴가 닫히고, 다음 Esc는 전체화면을 푼다.
     #[test]
@@ -3553,6 +3620,42 @@ mod tests {
         assert_eq!(app.show_exif, !exif);
         frame(&ctx, &mut app, vec![key(egui::Key::I)], |app, ctx| app.handle_keys(ctx));
         assert!(app.bulk_open, "일괄 분류는 EXIF가 쓰던 I를 받았다");
+    }
+
+    #[test]
+    fn independent_macos_control_is_ignored_by_execution_compare_and_capture() {
+        use egui::{Key, Modifiers};
+        use rawblow_core::shortcut::Chord;
+
+        for (ctrl, mac_cmd, command, allowed) in [
+            (true, false, true, true),   // Windows/Linux Ctrl
+            (false, true, true, true),   // macOS Command
+            (true, false, false, false), // macOS Control
+            (true, true, true, false),   // macOS Control+Command
+        ] {
+            let ctx = ko_ctx();
+            let mut app = hud_app(1);
+            let modifiers = Modifiers { ctrl, mac_cmd, command, ..Modifiers::NONE };
+            let chord = Chord::new("Q", command, false, false);
+            app.cfg.shortcuts.bind(ShortcutAction::Exif, chord.clone()).unwrap();
+            let original = app.show_exif;
+            let input = egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key: Key::Q, physical_key: None, pressed: true, repeat: false, modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.handle_keys(ctx);
+                assert_eq!(app.show_exif != original, allowed);
+                app.cfg.shortcuts.bind(ShortcutAction::LookCompare, chord.clone()).unwrap();
+                app.poll_look_compare(ctx);
+                assert_eq!(app.look_compare, allowed);
+                let captured = take_shortcut_key(ctx).map(|(key, m)| chord_from_key(key, m));
+                assert_eq!(captured, allowed.then(|| chord.clone()));
+            });
+        }
     }
 
     /// 누르고 있는 동안 룩 끄기(#125)는 맵의 키(기본 `\`)를 수식키까지 맞춰 읽는다(#123).

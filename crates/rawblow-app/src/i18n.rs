@@ -797,13 +797,13 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
             "Sets the size of labels, stars and color tags on thumbnails.",
             "サムネイルのラベル・星・カラータグの大きさを設定します。",
         ),
-        "사진 위에 EXIF를 표시합니다. I 키로 켜고 끕니다." => ("Shows EXIF over the photo. Press I to turn it on or off.", "写真の上にEXIFを表示します。Iキーでオン・オフします。"),
-        "히스토그램을 표시합니다. H 키로 켜고 끕니다." => ("Shows the histogram. Press H to turn it on or off.", "ヒストグラムを表示します。Hキーでオン・オフします。"),
-        "촬영 위치를 미니 지도로 표시합니다. M 키로 켜고 끕니다." => (
-            "Shows where the photo was taken on a mini map. Press M to turn it on or off.",
-            "撮影位置をミニマップに表示します。Mキーでオン・オフします。",
+        "사진 위에 EXIF를 표시합니다." => ("Shows EXIF over the photo.", "写真の上にEXIFを表示します。"),
+        "히스토그램을 표시합니다." => ("Shows the histogram.", "ヒストグラムを表示します。"),
+        "촬영 위치를 미니 지도로 표시합니다." => (
+            "Shows where the photo was taken on a mini map.",
+            "撮影位置をミニマップに表示します。",
         ),
-        "AF 포인트를 표시합니다. A 키로 켜고 끕니다." => ("Shows AF points. Press A to turn them on or off.", "AFポイントを表示します。Aキーでオン・オフ합니다。"),
+        "AF 포인트를 표시합니다." => ("Shows AF points.", "AFポイントを表示します。"),
         // #90 구도 보조선. 툴바·설정·치트시트 라벨.
         "구도" => ("Guides", "ガイド"),
         "구도선" => ("Guides", "ガイド"),
@@ -820,9 +820,9 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
         "사진 보기 화면의 배경색을 정합니다." => ("Sets the background color behind the photo.", "写真表示画面の背景色を設定します。"),
         "셀렉하면 다음 사진으로 넘어갑니다." => ("Moves to the next photo after you label one.", "セレクトすると次の写真に進みます。"),
         "셀렉 단축키입니다." => ("Culling shortcuts.", "セレクトのショートカットです。"),
-        "색 태그의 이름을 정합니다. Shift+1~5로 태그를 붙입니다." => (
-            "Sets names for color tags. Press Shift+1–5 to tag a photo.",
-            "カラータグの名前を設定します。Shift+1〜5でタグを付けます。",
+        "색 태그의 이름을 정합니다." => (
+            "Sets names for color tags.",
+            "カラータグの名前を設定します。",
         ),
         "전송할 때 처음 지정되는 폴더를 정합니다." => ("Sets the folder preselected when you transfer.", "転送時に最初に指定されるフォルダを設定します。"),
         "표시 언어를 정합니다." => ("Sets the display language.", "表示言語を設定します。"),

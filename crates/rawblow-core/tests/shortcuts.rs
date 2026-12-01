@@ -224,3 +224,16 @@ fn binding_an_action_that_had_no_key_unbinds_the_owner_and_survives_reload() {
     assert!(back.chords(ShortcutAction::Af).is_empty());
     assert_eq!(back, cfg.shortcuts);
 }
+
+#[test]
+fn stored_keys_are_normalized_before_conflicts_and_default_recovery() {
+    let map = load(&format!(
+        r#"{{"shortcuts":{{"bindings":[{},{},{}]}}}}"#,
+        b("Pick", "NotAKey", false, false),
+        b("Histogram", "q", true, false),
+        b("Af", "F35", false, false),
+    ));
+    assert_eq!(map.chords(ShortcutAction::Pick), vec![Chord::plain("Q")]);
+    assert_eq!(map.chords(ShortcutAction::Histogram), vec![Chord::new("Q", true, false, false)]);
+    assert_eq!(map.chords(ShortcutAction::Af), vec![Chord::plain("F35")]);
+}

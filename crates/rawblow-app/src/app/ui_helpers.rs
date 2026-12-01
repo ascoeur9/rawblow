@@ -366,6 +366,11 @@ pub(super) fn key_id(key: egui::Key) -> String {
     format!("{key:?}")
 }
 
+/// macOS의 독립 Control은 저장할 수 없다. Windows/Linux의 Ctrl은 command로 전달된다.
+pub(super) fn has_unsupported_macos_ctrl(m: egui::Modifiers) -> bool {
+    m.ctrl && (!m.command || m.mac_cmd)
+}
+
 pub(super) fn chord_from_key(key: egui::Key, modifiers: egui::Modifiers) -> rawblow_core::shortcut::Chord {
     rawblow_core::shortcut::Chord {
         key: key_id(key),
@@ -423,13 +428,15 @@ pub(super) fn keys_are_num_range(
 pub(super) fn take_shortcut_key(ctx: &egui::Context) -> Option<(egui::Key, egui::Modifiers)> {
     ctx.input_mut(|i| {
         let pos = i.events.iter().position(|ev| {
-            matches!(
-                ev,
-                egui::Event::Key { pressed: true, repeat: false, .. }
-                    | egui::Event::Copy
-                    | egui::Event::Cut
-                    | egui::Event::Paste(_)
-            )
+            match ev {
+                egui::Event::Key { pressed: true, repeat: false, modifiers, .. } => {
+                    !has_unsupported_macos_ctrl(*modifiers)
+                }
+                egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
+                    !has_unsupported_macos_ctrl(i.modifiers)
+                }
+                _ => false,
+            }
         })?;
         match i.events.remove(pos) {
             egui::Event::Key { key, modifiers, .. } => Some((key, modifiers)),

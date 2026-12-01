@@ -110,6 +110,28 @@ impl Chord {
         Self::new(key, false, false, false)
     }
 
+    /// egui 0.29 Key의 Debug 이름만 저장된 키로 인정한다.
+    fn normalize_key(&mut self) -> bool {
+        if self.key.len() == 1 && self.key.as_bytes()[0].is_ascii_alphabetic() {
+            self.key.make_ascii_uppercase();
+            return true;
+        }
+        match self.key.as_bytes() {
+            [b'N', b'u', b'm', b'0'..=b'9']
+            | [b'F', b'1'..=b'9']
+            | [b'F', b'1'..=b'2', b'0'..=b'9']
+            | [b'F', b'3', b'0'..=b'5'] => true,
+            _ => matches!(
+                self.key.as_str(),
+                "ArrowDown" | "ArrowLeft" | "ArrowRight" | "ArrowUp" | "Escape" | "Tab"
+                | "Backspace" | "Enter" | "Space" | "Insert" | "Delete" | "Home" | "End"
+                | "PageUp" | "PageDown" | "Copy" | "Cut" | "Paste" | "Colon" | "Comma"
+                | "Backslash" | "Slash" | "Pipe" | "Questionmark" | "OpenBracket" | "CloseBracket"
+                | "Backtick" | "Minus" | "Period" | "Plus" | "Equals" | "Semicolon" | "Quote"
+            ),
+        }
+    }
+
     /// 바꿀 수 없는 키. 맵에 넣지 않고, 설정에서 지정하려 하면 거절한다.
     /// - 화살표(넘김)·Esc(전체화면 해제·닫기)·Enter(전송)·F1·?·⇧/(치트시트): 수식키와 상관없이.
     /// - Tab: egui가 포커스 이동에 쓴다.
@@ -231,8 +253,8 @@ impl ShortcutMap {
     fn normalized(stored: Vec<Binding>, unbound: Vec<ShortcutAction>) -> Self {
         // 뒤에서부터 보며 키를 처음 만난 바인딩만 남긴다 — 나중에 지정한 쪽이 이긴다.
         let mut kept: Vec<Binding> = Vec::new();
-        for b in stored.into_iter().rev() {
-            if b.chord.is_fixed() || kept.iter().any(|k| k.chord == b.chord) {
+        for mut b in stored.into_iter().rev() {
+            if !b.chord.normalize_key() || b.chord.is_fixed() || kept.iter().any(|k| k.chord == b.chord) {
                 continue;
             }
             kept.push(b);
