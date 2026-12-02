@@ -264,10 +264,24 @@ impl Entry {
 }
 
 /// 파일시스템 읽기 전용 속성(#138, 니콘 바디 프로텍트). 메타데이터를 못 읽으면 false.
+/// 맥은 FAT32·exFAT 카드의 DOS 읽기 전용 속성을 권한 비트가 아니라 잠금 플래그(`uchg`,
+/// Finder 「잠금」)로 보여 준다(권한은 그대로 rwx). 그래서 그 플래그도 읽기 전용으로 본다.
 pub fn is_readonly_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.permissions().readonly())
-        .unwrap_or(false)
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.permissions().readonly() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const UF_IMMUTABLE: u32 = 0x0000_0002;
+        if meta.st_flags() & UF_IMMUTABLE != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// 표시 우선순위에 따라 대표 파일을 고른다(이미지 > RAW, 이미지 내 PREFERRED_IMAGE 순).

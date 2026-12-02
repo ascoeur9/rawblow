@@ -282,6 +282,24 @@ mod tests {
         restore_writable(dir.path());
     }
 
+    /// 맥 FAT·exFAT 카드의 DOS 읽기 전용(니콘 프로텍트)은 잠금 플래그 uchg로 보인다.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_protected_reads_macos_locked_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("DSC_0003.NEF");
+        fs::write(&locked, b"x").unwrap();
+        let chflags = |flag: &str| {
+            let ok = std::process::Command::new("chflags").arg(flag).arg(&locked).status().unwrap().success();
+            assert!(ok, "chflags {flag}");
+        };
+        chflags("uchg");
+        let readonly = is_readonly_file(&locked);
+        chflags("nouchg");
+        assert!(readonly, "uchg(잠금)는 프로텍트");
+        assert!(!is_readonly_file(&locked));
+    }
+
     #[test]
     fn is_protected_set_at_scan_from_members() {
         let dir = tempfile::tempdir().unwrap();
