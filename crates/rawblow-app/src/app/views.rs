@@ -3,8 +3,13 @@
 
 use super::*;
 
+/// 「이름 슬라이더 값」 한 묶음. egui `Slider::text`는 이름을 값 뒤에 붙여 줄에 늘어놓으면
+/// 이름이 다음 슬라이더 것처럼 보이므로 앞에 따로 두고, 묶음 사이를 띄운다.
 fn adjust_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> egui::Response {
-    ui.add(egui::Slider::new(value, range).text(label).fixed_decimals(2))
+    ui.label(label);
+    let resp = ui.add(egui::Slider::new(value, range).fixed_decimals(2));
+    ui.add_space(16.0);
+    resp
 }
 
 impl RawBlowApp {
@@ -456,7 +461,7 @@ impl RawBlowApp {
             ui.horizontal(|ui| {
                 kbd(ui, &key);
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new(tr(lang, "누르고 있는 동안 룩 끄기")).font(mono(9.5)).color(theme::INK4));
+                ui.label(egui::RichText::new(tr(lang, "누르고 있는 동안 룩·조정 끄기")).font(mono(9.5)).color(theme::INK4));
             });
         }
         pick
@@ -3245,7 +3250,7 @@ mod tests {
         let texts = open_menu_by_click(&ctx, &mut app);
         assert_eq!(app.lut_files.len(), 2, "열 때 다시 읽는다");
         let top = |t: &str| find(&texts, t).first().map(|r| r.top()).unwrap_or_else(|| panic!("메뉴에 {t}: {}", joined(&texts)));
-        let order = ["없음", "Rawblow-Warm", "Rawblow-Tungsten", "Rawblow-Chrome", "Rawblow-Pan", "Rawblow-Vivid", "Rawblow-Snap", "a", "B", "LUT 폴더 설정…", "누르고 있는 동안 룩 끄기"];
+        let order = ["없음", "Rawblow-Warm", "Rawblow-Tungsten", "Rawblow-Chrome", "Rawblow-Pan", "Rawblow-Vivid", "Rawblow-Snap", "a", "B", "LUT 폴더 설정…", "누르고 있는 동안 룩·조정 끄기"];
         for pair in order.windows(2) {
             assert!(top(pair[0]) < top(pair[1]), "{} 다음 {}", pair[0], pair[1]);
         }
@@ -3736,7 +3741,7 @@ mod tests {
             || row(&texts2, "file_00").is_none_or(|r| (r.top() - first.top()).abs() > 1.0);
         assert!(moved, "스크롤바를 누른 것이 맞다(목록이 넘어감)");
         // 안내 줄(선택 항목이 아님).
-        let hint = *find(&texts, "누르고 있는 동안 룩 끄기").first().expect("안내 줄");
+        let hint = *find(&texts, "누르고 있는 동안 룩·조정 끄기").first().expect("안내 줄");
         frame(&ctx, &mut app, click_at(hint.center()), shell);
         frame(&ctx, &mut app, vec![], shell);
         assert!(menu_open(&ctx), "안내 줄을 눌러도 열린 채");

@@ -479,7 +479,7 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
             "Pick a look (LUT) · histogram is before the look",
             "ルック（LUT）を選ぶ · ヒストグラムはルック適用前",
         ),
-        "누르고 있는 동안 룩 끄기" => ("Hold to turn the look off", "押している間ルックをオフ"),
+        "누르고 있는 동안 룩·조정 끄기" => ("Hold to turn look & adjustments off", "押している間ルック・調整をオフ"),
         "LUT 폴더 설정…" => ("LUT folder settings…", "LUTフォルダの設定…"),
         "설정에서 LUT 폴더를 지정하면 .cube 파일이 여기 나옵니다" => (
             "Set a LUT folder in Settings to list its .cube files here",
@@ -1051,7 +1051,7 @@ mod tests {
             "LUT를 읽지 못했습니다",
             // 툴바 LUT 버튼·메뉴·상태 바·설정 「LUT 폴더」(#125 후속).
             "룩(LUT) 고르기 · 히스토그램은 룩 적용 전",
-            "누르고 있는 동안 룩 끄기",
+            "누르고 있는 동안 룩·조정 끄기",
             "LUT 폴더 설정…",
             "설정에서 LUT 폴더를 지정하면 .cube 파일이 여기 나옵니다",
             "LUT 폴더에 .cube 파일이 없습니다",
