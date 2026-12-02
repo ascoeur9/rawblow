@@ -639,7 +639,7 @@ impl RawBlowApp {
         let lang = self.lang;
         // 포인터가 입력칸에 포커스를 주는 프레임에는 위젯이 키도 함께 받게 한다.
         let rebind_id = egui::Id::new(SHORTCUT_REBIND_ID);
-        if ctx.wants_keyboard_input() {
+        if text_input_focused(ctx) {
             ctx.data_mut(|d| d.remove::<ShortcutAction>(rebind_id));
         } else if !ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released()) {
             self.poll_shortcut_rebind(ctx, lang);
@@ -1277,7 +1277,7 @@ impl RawBlowApp {
                     }); // column
                 });
             });
-        if ctx.wants_keyboard_input() {
+        if text_input_focused(ctx) {
             ctx.data_mut(|d| d.remove::<ShortcutAction>(rebind_id));
         }
         // Esc = 돌아가기(#69). 라이센스 페이지가 떠 있으면 그 페이지가 Esc를 처리한다(실제로 licenses가

@@ -178,22 +178,44 @@ pub struct ShortcutMap {
 }
 
 /// 파일에 적힌 그대로. 비어 있는 JSON 객체는 기본(QWER)이다.
+/// 항목은 하나씩 읽고 못 읽는 것(다음 버전의 새 동작, 손으로 고치다 빠진 필드)은 버린다 —
+/// 한 항목 때문에 설정 파일 전체가 `.corrupt`로 밀려 초기화되지 않게.
 #[derive(Deserialize)]
 #[serde(default)]
 struct StoredMap {
-    bindings: Vec<Binding>,
-    unbound: Vec<ShortcutAction>,
+    bindings: Vec<Lenient<Binding>>,
+    unbound: Vec<Lenient<ShortcutAction>>,
+}
+
+/// 읽히면 값, 아니면 버릴 자리.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Lenient<T> {
+    Ok(T),
+    Skip(serde::de::IgnoredAny),
+}
+
+impl<T> Lenient<T> {
+    fn ok(self) -> Option<T> {
+        match self {
+            Lenient::Ok(v) => Some(v),
+            Lenient::Skip(_) => None,
+        }
+    }
 }
 
 impl Default for StoredMap {
     fn default() -> Self {
-        StoredMap { bindings: default_bindings(), unbound: Vec::new() }
+        StoredMap { bindings: default_bindings().into_iter().map(Lenient::Ok).collect(), unbound: Vec::new() }
     }
 }
 
 impl From<StoredMap> for ShortcutMap {
     fn from(stored: StoredMap) -> Self {
-        ShortcutMap::normalized(stored.bindings, stored.unbound)
+        ShortcutMap::normalized(
+            stored.bindings.into_iter().filter_map(Lenient::ok).collect(),
+            stored.unbound.into_iter().filter_map(Lenient::ok).collect(),
+        )
     }
 }
 

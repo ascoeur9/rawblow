@@ -237,3 +237,23 @@ fn stored_keys_are_normalized_before_conflicts_and_default_recovery() {
     assert_eq!(map.chords(ShortcutAction::Histogram), vec![Chord::new("Q", true, false, false)]);
     assert_eq!(map.chords(ShortcutAction::Af), vec![Chord::plain("F35")]);
 }
+
+#[test]
+fn a_saved_file_with_unknown_or_broken_entries_keeps_the_rest_of_the_config() {
+    // 다음 버전이 새 동작을 적어 둔 파일, 손으로 고치다 alt가 빠진 줄. 그 항목만 버리고
+    // 설정 파일 나머지(최근 폴더 등)와 다른 단축키는 그대로 읽는다.
+    let json = format!(
+        r#"{{"recent_folders":["/photos"],"shortcuts":{{"bindings":[{},{},{}],"unbound":["Hold","SomeFutureAction"]}}}}"#,
+        b("SomeFutureAction", "K", false, false),
+        r#"{"action":"Reject","chord":{"key":"L","command":false,"shift":false}}"#,
+        b("Pick", "J", false, false),
+    );
+    let cfg: Config = serde_json::from_str(&json).expect("항목 하나 때문에 설정 전체를 버리지 않는다");
+    assert_one_action_per_key(&cfg.shortcuts);
+    assert_eq!(cfg.recent_folders, vec!["/photos".to_string()]);
+    let map = cfg.shortcuts;
+    assert_eq!(map.resolve(&Chord::plain("J")), one(ShortcutAction::Pick));
+    assert_eq!(map.resolve(&Chord::plain("K")), Resolve::None, "모르는 동작의 키는 버린다");
+    assert!(map.chords(ShortcutAction::Hold).is_empty(), "읽힌 unbound는 그대로");
+    assert_eq!(map.chords(ShortcutAction::Reject), vec![Chord::plain("E")], "깨진 줄은 버리고 기본 키");
+}

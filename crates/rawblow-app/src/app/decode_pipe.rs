@@ -493,7 +493,7 @@ impl RawBlowApp {
         // 키는 저장된 단축키(#123, 기본 `\`). 수식키까지 같아야 한다 — ⇧\ 같은 다른 동작과 겹치지 않게.
         let keys = self.cfg.shortcuts.chords(ShortcutAction::LookCompare);
         let held = !self.has_modal()
-            && !ctx.wants_keyboard_input()
+            && !text_input_focused(ctx)
             && ctx.input(|i| {
                 !has_unsupported_macos_ctrl(i.modifiers) && keys.iter().any(|c| {
                     egui_key(&c.key).is_some_and(|k| i.key_down(k))

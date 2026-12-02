@@ -3515,6 +3515,22 @@ mod tests {
         assert_eq!(app.index, 1);
     }
 
+    /// Tab으로 버튼에 포커스가 가도 단축키는 계속 된다. 입력칸 포커스만 단축키를 쉬게 한다.
+    #[test]
+    fn tab_focus_on_a_button_keeps_shortcuts_working() {
+        use egui::Key;
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        app.cfg.auto_advance = false;
+        frame(&ctx, &mut app, vec![], keys_then_screen);
+        frame(&ctx, &mut app, vec![key(Key::Tab)], keys_then_screen);
+        frame(&ctx, &mut app, vec![], keys_then_screen);
+        assert!(ctx.memory(|m| m.focused()).is_some(), "전제: Tab으로 어떤 위젯이 포커스를 받는다");
+        assert!(!text_input_focused(&ctx));
+        frame(&ctx, &mut app, vec![key(Key::Num3)], keys_then_screen);
+        assert_eq!(app.items[0].entry.stars, 3);
+    }
+
     #[test]
     fn slider_drag_updates_current_preview_and_commits_neighbors_on_release() {
         let ctx = ko_ctx();

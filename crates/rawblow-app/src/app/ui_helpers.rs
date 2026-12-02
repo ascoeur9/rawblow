@@ -3,6 +3,14 @@
 
 use super::*;
 
+/// 입력칸(TextEdit, 편집 중인 DragValue)이 키보드 포커스를 가졌는가. 이때만 전역 단축키를 쉰다.
+/// `Context::wants_keyboard_input`은 Tab·화살표로 버튼에 포커스가 간 경우에도 참이라, 그것으로
+/// 막으면 메인 화면에서 Tab 한 번에 모든 단축키가 멎는다. 편집 중인 DragValue는 같은 id로
+/// TextEdit를 그리므로 TextEdit 상태로 함께 잡힌다.
+pub(super) fn text_input_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+}
+
 // ── 보조 위젯 ──────────────────────────────────────────────
 pub(super) fn toggle_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let btn = egui::Button::new(toggle_btn_text(label, active))

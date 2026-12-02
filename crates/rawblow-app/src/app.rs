@@ -2063,7 +2063,7 @@ impl RawBlowApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        if text_input_focused(ctx) {
             return;
         }
         // 룩 메뉴가 열려 있으면 Esc는 메뉴만 닫고(팝업이 직접 받는다) 휠로 사진을 넘기지 않는다.
