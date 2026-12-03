@@ -139,15 +139,33 @@ impl RawBlowApp {
             }
             TbItem::Sep => vsep(ui),
             TbItem::Toggle { label, tip, action } => {
-                let resp = toggle_btn(ui, label, self.tb_active(*action));
+                let active = self.tb_active(*action);
+                let resp = if *action == TbAction::Adjust {
+                    // 「조정」 글자 오른쪽에 점 자리를 늘 비워 둔다 — 점이 생기고 없어져도 툴바가 흔들리지 않게.
+                    // 넓힌 버튼은 egui가 글자를 가운데 두므로, 빈 버튼에 글자를 왼쪽 패딩 자리에 직접 그린다.
+                    let pad = ui.spacing().button_padding;
+                    let galley = tb_galley(ui, toggle_btn_text(label, active));
+                    let size = galley.size();
+                    let btn = egui::Button::new("")
+                        .fill(if active { theme::BG3 } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(1.0_f32, if active { theme::LINE2 } else { Color32::TRANSPARENT }))
+                        .min_size(Vec2::new(size.x + 2.0 * pad.x + ADJUST_DOT_SLOT, size.y + 2.0 * pad.y));
+                    let resp = ui.add(btn);
+                    let text_pos = Pos2::new(resp.rect.left() + pad.x, resp.rect.center().y - size.y / 2.0);
+                    ui.painter().galley(text_pos, galley, theme::INK);
+                    // 조정 줄을 접어 둬도 조정이 걸려 있으면 글자 바로 오른쪽(세로 가운데)에 점을 찍는다.
+                    if !self.cfg.adjust.is_neutral() {
+                        let c = Pos2::new(text_pos.x + size.x + ADJUST_DOT_GAP + ADJUST_DOT_R, resp.rect.center().y);
+                        ui.painter().circle_filled(c, ADJUST_DOT_R, theme::ACCENT);
+                    }
+                    resp
+                } else {
+                    toggle_btn(ui, label, active)
+                };
                 let resp = match tip {
                     Some(t) => resp.on_hover_text(t.as_str()),
                     None => resp,
                 };
-                // 조정 줄을 접어 둬도 조정이 걸려 있으면 버튼 오른쪽 위에 점을 찍는다(폭은 그대로).
-                if *action == TbAction::Adjust && !self.cfg.adjust.is_neutral() {
-                    ui.painter().circle_filled(resp.rect.right_top() + Vec2::new(-4.0, 4.0), 2.5, theme::ACCENT);
-                }
                 if resp.clicked() {
                     self.tb_click(*action);
                 }
@@ -2244,6 +2262,11 @@ fn toolbar_items(c: &TbContent, tier: ToolbarTier) -> (Vec<TbItem>, Vec<TbItem>)
     (left, right)
 }
 
+/// 「조정」 버튼의 적용 중 점: 글자와의 간격, 반지름, 버튼에 늘 비워 두는 폭(간격 + 지름 + 여유).
+const ADJUST_DOT_GAP: f32 = 4.0;
+const ADJUST_DOT_R: f32 = 2.5;
+const ADJUST_DOT_SLOT: f32 = ADJUST_DOT_GAP + 2.0 * ADJUST_DOT_R + 1.0;
+
 /// 버튼·라벨과 같은 방식으로 글자를 배치한다(줄바꿈 없음, 기본 글꼴은 Button).
 fn tb_galley(ui: &egui::Ui, text: egui::RichText) -> std::sync::Arc<egui::Galley> {
     egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
@@ -2271,7 +2294,10 @@ fn tb_extent(ui: &egui::Ui, items: &[TbItem], spacing: f32) -> f32 {
         let (before, w, after) = match item {
             TbItem::Logo => (0.0, TB_LOGO, TB_LOGO_GAP),
             TbItem::Sep => (VSEP_GAP, 1.0, VSEP_GAP),
-            TbItem::Toggle { label, .. } => (0.0, tb_galley(ui, toggle_btn_text(label, false)).size().x + 2.0 * pad, 0.0),
+            TbItem::Toggle { label, action, .. } => {
+                let slot = if *action == TbAction::Adjust { ADJUST_DOT_SLOT } else { 0.0 };
+                (0.0, tb_galley(ui, toggle_btn_text(label, false)).size().x + 2.0 * pad + slot, 0.0)
+            }
             TbItem::Look(btn) => (0.0, look_btn_size(ui, btn).x, 0.0),
             TbItem::Accent { label, .. } => (0.0, tb_galley(ui, accent_text(label)).size().x + 2.0 * pad, 0.0),
         };
@@ -3765,7 +3791,8 @@ mod tests {
     #[test]
     fn toolbar_does_not_jump_while_menu_is_open() {
         let mut changed = Vec::new();
-        for w in (1000..=1800).step_by(50) {
+        // 긴 파일 이름도 13자 + …로 줄어 빌트인 이름과 폭 차이가 몇 px뿐이라 촘촘히 훑는다.
+        for w in (1000..=1800).step_by(4) {
             let w = w as f32;
             let size = Vec2::new(w, SCREEN.y);
             let dir = temp_dir(&format!("menu_freeze_{w}"));
@@ -4041,6 +4068,44 @@ mod tests {
         frame(&ctx, &mut app, click_at(btn), shell);
         assert!(!app.cfg.show_adjust, "다시 누르면 접는다");
         assert_eq!(app.cfg.adjust.exposure, 0.5, "접어도 조정은 남는다");
+    }
+
+    /// 조정이 걸려 있으면 「조정」 글자 바로 오른쪽, 세로 가운데에 점. 버튼 폭은 점 유무와 상관없이 같다.
+    #[test]
+    fn adjust_dot_sits_right_of_the_label_without_moving_the_toolbar() {
+        fn dots(shapes: &[egui::epaint::ClippedShape]) -> Vec<Pos2> {
+            fn walk(s: &egui::Shape, out: &mut Vec<Pos2>) {
+                match s {
+                    egui::Shape::Circle(c) if c.fill == theme::ACCENT && (c.radius - ADJUST_DOT_R).abs() < 0.01 => out.push(c.center),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+            out
+        }
+        /// 툴바 한 프레임: (글자, 배치, 점 위치들).
+        fn draw(ctx: &egui::Context, app: &mut RawBlowApp) -> (Texts, ToolbarLayout, Vec<Pos2>) {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), ..Default::default() };
+            let mut layout = None;
+            let out = ctx.run(input, |ctx| layout = Some(app.ui_toolbar(ctx)));
+            (texts_of(&out), layout.unwrap(), dots(&out.shapes))
+        }
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        let (_, plain, none) = draw(&ctx, &mut app);
+        assert!(none.is_empty(), "조정이 없으면 점도 없다");
+        app.cfg.adjust.exposure = 0.5;
+        let (texts, dotted, found) = draw(&ctx, &mut app);
+        assert_eq!(plain.left_end, dotted.left_end, "점이 생겨도 버튼 폭은 그대로");
+        assert_eq!(found.len(), 1, "점 하나 {found:?}");
+        let label = *find(&texts, "조정")[0];
+        let c = found[0];
+        let gap = c.x - ADJUST_DOT_R - label.right();
+        assert!(gap > 0.0 && gap < ADJUST_DOT_GAP + 0.5, "글자 바로 오른쪽 {c:?} {label:?}");
+        assert!((c.y - label.center().y).abs() < 1.5, "세로 가운데 {c:?} {label:?}");
+        assert!(c.x + ADJUST_DOT_R <= dotted.left_end, "버튼 안");
     }
 
     /// 조정 줄 오른쪽 끝 「조정 초기화」는 네 값을 한 번에 0으로 되돌린다. 이미 0이면 눌러도 그대로.
