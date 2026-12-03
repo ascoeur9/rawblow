@@ -12,6 +12,39 @@ fn adjust_slider(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::op
     resp
 }
 
+/// 색온도 켈빈 차이 글자: 「+100K」「0K」「-50K」.
+pub(super) fn kelvin_text(v: f64) -> String {
+    let k = v.round() as i64;
+    if k > 0 {
+        format!("+{k}K")
+    } else {
+        format!("{k}K")
+    }
+}
+
+/// 값 칸에 친 글자를 켈빈 차이로. 「+100」「-50k」「100K」「−50 K」를 받는다. 숫자가 아니면 None.
+pub(super) fn parse_kelvin(text: &str) -> Option<f64> {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let t = t.replace('−', "-");
+    let t = t.trim_end_matches(['k', 'K']);
+    let t = t.strip_prefix('+').unwrap_or(t);
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// 색온도 「이름 슬라이더 값」. 켈빈 차이를 50K 단위로 끌고, 값 칸에 「+100K」처럼 쳐 넣을 수 있다.
+fn temp_slider(ui: &mut egui::Ui, label: &str, value: &mut f32) -> egui::Response {
+    use rawblow_core::adjust::TEMP_RANGE_K;
+    ui.label(label);
+    let resp = ui.add(
+        egui::Slider::new(value, -TEMP_RANGE_K..=TEMP_RANGE_K)
+            .step_by(50.0)
+            .custom_formatter(|v, _| kelvin_text(v))
+            .custom_parser(parse_kelvin),
+    );
+    ui.add_space(16.0);
+    resp
+}
+
 impl RawBlowApp {
     // ── Studio 셸: 툴바 + 좌측레일 + 필름스트립 + 상태바 + 중앙 ──
     /// 사진 표시 화면(매팅) 배경색(#36). 설정값이 있으면 그 색, 없으면 앱 기본(near-black void).
@@ -39,7 +72,8 @@ impl RawBlowApp {
 
     pub(super) fn ui_shell(&mut self, ctx: &egui::Context) {
         self.ui_toolbar(ctx);
-        if self.view == ViewMode::Single {
+        // 조정 줄은 툴바 「조정」 버튼으로 펼칠 때만. 접어도 조정 값은 계속 적용된다(#130).
+        if self.view == ViewMode::Single && self.cfg.show_adjust {
             self.ui_adjust_bar(ctx);
         }
         self.ui_status_bar(ctx);
@@ -110,19 +144,15 @@ impl RawBlowApp {
                     Some(t) => resp.on_hover_text(t.as_str()),
                     None => resp,
                 };
+                // 조정 줄을 접어 둬도 조정이 걸려 있으면 버튼 오른쪽 위에 점을 찍는다(폭은 그대로).
+                if *action == TbAction::Adjust && !self.cfg.adjust.is_neutral() {
+                    ui.painter().circle_filled(resp.rect.right_top() + Vec2::new(-4.0, 4.0), 2.5, theme::ACCENT);
+                }
                 if resp.clicked() {
                     self.tb_click(*action);
                 }
                 resp.rect
             }
-            TbItem::Arrow { glyph, action } => {
-                let resp = ui.add(egui::Button::new(*glyph).frame(false));
-                if resp.clicked() {
-                    self.tb_click(*action);
-                }
-                resp.rect
-            }
-            TbItem::Counter(text) => ui.label(counter_text(text)).rect,
             TbItem::Look(btn) => {
                 let r = self.ui_look_button(ui, btn);
                 layout.look = Some(r);
@@ -162,11 +192,10 @@ impl RawBlowApp {
             TbAction::Exif => self.show_exif,
             TbAction::Hist => self.show_hist,
             TbAction::Guides => self.cfg.guides != GuidePreset::Off,
+            TbAction::Adjust => self.cfg.show_adjust,
             TbAction::Settings => self.show_settings,
             TbAction::Help => self.show_help,
             TbAction::OpenFolder
-            | TbAction::Prev
-            | TbAction::Next
             | TbAction::Transfer
             | TbAction::Jump
             | TbAction::Bulk => false,
@@ -179,8 +208,6 @@ impl RawBlowApp {
             TbAction::OpenFolder => self.pick_folder(),
             TbAction::Single => self.view = ViewMode::Single,
             TbAction::Grid => self.view = ViewMode::Grid,
-            TbAction::Prev => self.advance(-1),
-            TbAction::Next => self.advance(1),
             TbAction::Fit => {
                 self.fit = true;
                 self.pan = Vec2::ZERO;
@@ -195,6 +222,10 @@ impl RawBlowApp {
             TbAction::Exif => self.show_exif = !self.show_exif,
             TbAction::Hist => self.show_hist = !self.show_hist,
             TbAction::Guides => self.cycle_guides(),
+            TbAction::Adjust => {
+                self.cfg.show_adjust = !self.cfg.show_adjust;
+                self.persist_cfg();
+            }
             TbAction::Transfer => self.open_transfer(),
             TbAction::Jump => self.jump_open = true,
             // 그리드 모드 한정: 파일명으로 일괄 라벨링(#3).
@@ -211,11 +242,9 @@ impl RawBlowApp {
 
     /// 지금 화면에 그릴 툴바 내용.
     fn toolbar_content(&self, tier: ToolbarTier) -> TbContent {
-        let f = self.filtered();
         TbContent {
             lang: self.lang,
             view: self.view,
-            counter: counter_label((self.index + 1).min(f.len().max(1)), f.len()),
             guide: tr(self.lang, self.cfg.guides.label_ko()),
             look: look_button(&self.cfg.look, self.look_compare, tier),
             keys: TbKeys::from_map(&self.cfg.shortcuts),
@@ -232,12 +261,9 @@ impl RawBlowApp {
     }
 
     /// 이 단계에서 최악 내용이 차지하는 폭(왼쪽 묶음 + 오른쪽 묶음, 사이 여백 제외).
-    /// 최악 내용: 이 폴더 장수의 카운터, 가장 넓은 구도 이름, 나올 수 있는 가장 넓은 LUT 라벨.
+    /// 최악 내용: 가장 넓은 구도 이름, 나올 수 있는 가장 넓은 LUT 라벨.
     pub(super) fn toolbar_need(&self, ui: &egui::Ui, tier: ToolbarTier) -> f32 {
         let lang = self.lang;
-        // 카운터는 「{:03} / 전체」라 위치·필터와 상관없이 전체 장수의 자릿수가 상한이다.
-        let n = self.items.len().max(999);
-        let counter = counter_label(n, n);
         let guide = GUIDE_PRESETS
             .iter()
             .map(|g| tr(lang, g.label_ko()))
@@ -252,7 +278,7 @@ impl RawBlowApp {
         [ViewMode::Single, ViewMode::Grid]
             .into_iter()
             .map(|view| {
-                let c = TbContent { lang, view, counter: counter.clone(), guide, look: look.clone(), keys: keys.clone() };
+                let c = TbContent { lang, view, guide, look: look.clone(), keys: keys.clone() };
                 let (left, right) = toolbar_items(&c, tier);
                 let spacing = tb_spacing(ui, tier);
                 tb_extent(ui, &left, spacing) + tb_extent(ui, &right, spacing)
@@ -481,7 +507,7 @@ impl RawBlowApp {
                     ui.spacing_mut().slider_width = 88.0;
                     for resp in [
                         adjust_slider(ui, tr(lang, "노출"), &mut self.cfg.adjust.exposure, -2.0..=2.0),
-                        adjust_slider(ui, tr(lang, "색온도"), &mut self.cfg.adjust.temperature, -1.0..=1.0),
+                        temp_slider(ui, tr(lang, "색온도"), &mut self.cfg.adjust.temp_k),
                         adjust_slider(ui, tr(lang, "대비"), &mut self.cfg.adjust.contrast, -1.0..=1.0),
                         adjust_slider(ui, tr(lang, "그레인"), &mut self.cfg.adjust.grain, 0.0..=1.0),
                     ] {
@@ -489,6 +515,15 @@ impl RawBlowApp {
                         dragging |= resp.dragged();
                         stopped |= resp.drag_stopped();
                     }
+                    // 오른쪽 끝: 네 값을 한 번에 0으로. 이미 0이면 누를 수 없다.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let neutral = self.cfg.adjust.is_neutral();
+                        if ui.add_enabled(!neutral, egui::Button::new(tr(lang, "조정 초기화"))).clicked() {
+                            self.cfg.adjust = rawblow_core::adjust::Adjust::default();
+                            changed = true;
+                            dragging = false;
+                        }
+                    });
                 });
             });
         if changed {
@@ -801,41 +836,6 @@ impl RawBlowApp {
                 });
                 if let Some(tf) = new_tag_filter {
                     self.apply_tag_filter(tf);
-                }
-
-                // 바디 프로텍트(#138): 파일 읽기 전용 항목만. 라벨·별점·태그와 독립 AND.
-                // AI 컬링 창의 같은 칩과 한 상태(protected_only)를 공유한다.
-                ui.add_space(4.0);
-                {
-                    let on = self.protected_only;
-                    let resp = ui
-                        .allocate_response(Vec2::new(RAIL_W - 16.0, 24.0), Sense::click())
-                        .on_hover_text(tr(lang, "니콘 바디 프로텍트(파일 읽기 전용)만 보여 줍니다"));
-                    let rect = resp.rect;
-                    let p = ui.painter();
-                    if on {
-                        p.rect_filled(rect, Rounding::same(4.0), theme::BG3);
-                    }
-                    let bx = Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), Vec2::splat(12.0));
-                    p.rect(
-                        bx,
-                        Rounding::same(3.0),
-                        if on { theme::ACCENT } else { Color32::TRANSPARENT },
-                        Stroke::new(1.5_f32, if on { theme::ACCENT } else { theme::LINE3 }),
-                    );
-                    p.text(
-                        Pos2::new(rect.left() + 30.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        tr(lang, "읽기 전용(프로텍트)만"),
-                        prop(11.5),
-                        if on { theme::INK } else { theme::INK2 },
-                    );
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        self.apply_protected_filter(!on);
-                    }
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -1895,7 +1895,10 @@ impl RawBlowApp {
 
     /// 전체화면. 룩 고르기 UI는 두지 않는다(룩 적용과 `\` 비교는 그대로 동작).
     pub(super) fn ui_fullscreen(&mut self, ctx: &egui::Context) {
-        self.ui_adjust_bar(ctx);
+        // 툴바가 없으므로 단일 보기에서 펼쳐 둔 상태를 따른다(#130).
+        if self.cfg.show_adjust {
+            self.ui_adjust_bar(ctx);
+        }
         let bg = self.photo_bg();
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(bg))
@@ -2090,8 +2093,6 @@ enum TbAction {
     OpenFolder,
     Single,
     Grid,
-    Prev,
-    Next,
     Fit,
     OneToOne,
     Orig,
@@ -2099,6 +2100,8 @@ enum TbAction {
     Exif,
     Hist,
     Guides,
+    /// 조정 줄 펼치기/접기(#130).
+    Adjust,
     Transfer,
     Jump,
     Bulk,
@@ -2112,10 +2115,6 @@ enum TbItem {
     Sep,
     /// toggle_btn. 힌트를 뗀 단계에서는 원래 라벨이 툴팁으로 간다.
     Toggle { label: String, tip: Option<String>, action: TbAction },
-    /// 테두리 없는 ◀ ▶.
-    Arrow { glyph: &'static str, action: TbAction },
-    /// 위치 카운터(mono 12).
-    Counter(String),
     Look(LookBtn),
     /// 강조색 전송 버튼.
     Accent { label: String, tip: Option<String>, action: TbAction },
@@ -2125,7 +2124,6 @@ enum TbItem {
 struct TbContent {
     lang: Lang,
     view: ViewMode,
-    counter: String,
     /// 구도 버튼 이름(번역됨). 끔이면 「구도」.
     guide: &'static str,
     look: LookBtn,
@@ -2204,10 +2202,6 @@ fn toolbar_items(c: &TbContent, tier: ToolbarTier) -> (Vec<TbItem>, Vec<TbItem>)
         toggle("Single", &k.view, switch, TbAction::Single),
         toggle("Grid", &k.view, switch, TbAction::Grid),
         TbItem::Sep,
-        TbItem::Arrow { glyph: "◀", action: TbAction::Prev },
-        TbItem::Counter(c.counter.clone()),
-        TbItem::Arrow { glyph: "▶", action: TbAction::Next },
-        TbItem::Sep,
         toggle("Fit", &k.fit, None, TbAction::Fit),
         toggle("1:1", &k.fit, None, TbAction::OneToOne),
         toggle("ORIG", &k.orig, None, TbAction::Orig),
@@ -2229,6 +2223,12 @@ fn toolbar_items(c: &TbContent, tier: ToolbarTier) -> (Vec<TbItem>, Vec<TbItem>)
         };
         left.push(TbItem::Toggle { label, tip, action: TbAction::Guides });
         left.push(TbItem::Look(c.look.clone()));
+        // 표시 조정 줄(#130) 펼치기/접기. 키가 없어 이름만.
+        left.push(TbItem::Toggle {
+            label: tr(lang, "조정").to_string(),
+            tip: Some(tr(lang, "노출·색온도·대비·그레인 줄 열기/닫기").to_string()),
+            action: TbAction::Adjust,
+        });
     }
     let (send, send_tip) = hinted(tier, tr(lang, "전송"), k.transfer.as_deref(), None);
     let mut right = vec![
@@ -2247,14 +2247,6 @@ fn toolbar_items(c: &TbContent, tier: ToolbarTier) -> (Vec<TbItem>, Vec<TbItem>)
 /// 버튼·라벨과 같은 방식으로 글자를 배치한다(줄바꿈 없음, 기본 글꼴은 Button).
 fn tb_galley(ui: &egui::Ui, text: egui::RichText) -> std::sync::Arc<egui::Galley> {
     egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
-}
-
-fn counter_label(pos: usize, len: usize) -> String {
-    format!("{pos:03} / {len}")
-}
-
-fn counter_text(text: &str) -> egui::RichText {
-    egui::RichText::new(text).font(mono(12.0)).color(theme::INK).background_color(theme::BG2)
 }
 
 fn accent_text(label: &str) -> egui::RichText {
@@ -2280,8 +2272,6 @@ fn tb_extent(ui: &egui::Ui, items: &[TbItem], spacing: f32) -> f32 {
             TbItem::Logo => (0.0, TB_LOGO, TB_LOGO_GAP),
             TbItem::Sep => (VSEP_GAP, 1.0, VSEP_GAP),
             TbItem::Toggle { label, .. } => (0.0, tb_galley(ui, toggle_btn_text(label, false)).size().x + 2.0 * pad, 0.0),
-            TbItem::Arrow { glyph, .. } => (0.0, tb_galley(ui, egui::RichText::new(*glyph)).size().x, 0.0),
-            TbItem::Counter(text) => (0.0, tb_galley(ui, counter_text(text)).size().x, 0.0),
             TbItem::Look(btn) => (0.0, look_btn_size(ui, btn).x, 0.0),
             TbItem::Accent { label, .. } => (0.0, tb_galley(ui, accent_text(label)).size().x + 2.0 * pad, 0.0),
         };
@@ -2615,6 +2605,12 @@ mod tests {
         Rect::from_min_max(Pos2::new(RAIL_W, TOOLBAR_H), Pos2::new(SCREEN.x, SCREEN.y - FILMSTRIP_H - STATUS_H))
     }
 
+    /// 사진 위이면서 열린 LUT 메뉴 밖인 곳(가운데 아래쪽). 툴바가 좁아져 메뉴가 사진 가운데를 덮을 수 있다.
+    fn photo_spot() -> Pos2 {
+        let a = central_area();
+        Pos2::new(a.center().x, a.bottom() - 80.0)
+    }
+
     fn menu_open(ctx: &egui::Context) -> bool {
         ctx.memory(|m| m.is_popup_open(egui::Id::new(LOOK_MENU_ID)))
     }
@@ -2662,8 +2658,9 @@ mod tests {
         assert!(lut_text(&texts).is_some(), "단일 보기 툴바에 LUT 버튼");
         let (_, layout) = run_at(&ctx, &mut app, SCREEN, vec![], |app, ctx| app.ui_toolbar(ctx));
         let look_rect = layout.look.expect("LUT 버튼 자리");
-        // 구도 버튼 바로 뒤(왼쪽 묶음 맨 끝).
-        assert!((look_rect.right() - layout.left_end).abs() < 0.5);
+        // 구도 버튼 뒤, 왼쪽 묶음 맨 끝의 「조정」 버튼 앞.
+        assert!(layout.left_end > look_rect.right() + 4.0, "LUT 뒤에 조정 버튼");
+        assert!(!find(&texts, "조정").is_empty(), "단일 보기 툴바에 조정 버튼");
 
         app.view = ViewMode::Grid;
         let grid = frame(&ctx, &mut app, vec![], shell);
@@ -2816,7 +2813,7 @@ mod tests {
     #[test]
     fn toolbar_never_overlaps_with_wide_fonts() {
         let seen = assert_toolbar_never_overlaps(|lang| wide_ctx(lang, 1.10), "넓은 글꼴");
-        assert!(seen.iter().any(|(_, t)| *t == ToolbarTier::Tight), "넓은 글꼴 900pt에서는 Tight까지 내려간다 {seen:?}");
+        assert!(seen.iter().any(|(_, t)| *t >= ToolbarTier::Compact), "넓은 글꼴 900pt에서는 Compact 이하로 내려간다 {seen:?}");
         assert!(seen.iter().any(|(_, t)| *t == ToolbarTier::Full), "넓은 창은 여전히 Full {seen:?}");
     }
 
@@ -2825,7 +2822,13 @@ mod tests {
     fn tight_tier_keeps_compact_labels_and_measures_what_it_draws() {
         let ctx = wide_ctx(Lang::Ja, 1.10);
         let mut app = worst_app_n(Lang::Ja, 12000);
-        let size = Vec2::new(900.0, 800.0);
+        // 최소 창 폭(900)에서는 Compact로 들어갈 수 있어, Tight가 되는 폭까지 줄여서 본다.
+        let size = (500..=900)
+            .rev()
+            .step_by(10)
+            .map(|w| Vec2::new(w as f32, 800.0))
+            .find(|&size| run_at(&ctx, &mut app, size, vec![], |app, ctx| app.ui_toolbar(ctx)).1.tier == ToolbarTier::Tight)
+            .expect("Tight가 되는 폭");
         let (texts, l) = run_at(&ctx, &mut app, size, vec![], |app, ctx| app.ui_toolbar(ctx));
         assert_eq!(l.tier, ToolbarTier::Tight);
         assert!(!find(&texts, "LUT").is_empty(), "LUT 버튼은 「LUT」만");
@@ -2949,7 +2952,6 @@ mod tests {
         let c = TbContent {
             lang: Lang::Ko,
             view,
-            counter: counter_label(1, 3),
             guide,
             look: look_button(&look("Rawblow-Warm", ""), false, tier),
             keys: TbKeys::from_map(map),
@@ -3413,7 +3415,7 @@ mod tests {
 
     #[test]
     fn shield_blocks_photo_click_and_closes_menu() {
-        let center = central_area().center();
+        let center = photo_spot();
         // 대조: 메뉴가 닫혀 있으면 사진 클릭이 1:1을 요청한다.
         let ctx = ko_ctx();
         let mut app = hud_app(3);
@@ -3461,7 +3463,7 @@ mod tests {
         open_menu(&ctx);
         frame(&ctx, &mut app, vec![], shell);
         let pan0 = app.pan;
-        let start = central_area().center();
+        let start = photo_spot();
         frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], shell);
         for dx in [20.0, 40.0, 60.0] {
             frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start - Vec2::new(dx, 0.0))], shell);
@@ -3498,6 +3500,7 @@ mod tests {
         use egui::Key;
         let ctx = ko_ctx();
         let mut app = hud_app(3);
+        app.cfg.show_adjust = true;
         app.cfg.auto_advance = true;
         for item in &mut app.items {
             item.entry.label = Label::Unrated;
@@ -3762,7 +3765,8 @@ mod tests {
     #[test]
     fn toolbar_does_not_jump_while_menu_is_open() {
         let mut changed = Vec::new();
-        for w in [1100.0, 1280.0, 1440.0, 1600.0, 1800.0] {
+        for w in (1000..=1800).step_by(50) {
+            let w = w as f32;
             let size = Vec2::new(w, SCREEN.y);
             let dir = temp_dir(&format!("menu_freeze_{w}"));
             std::fs::write(dir.join("readme.txt"), "x").unwrap();
@@ -3969,10 +3973,11 @@ mod tests {
         }
     }
 
-    fn shell_text(view: ViewMode) -> String {
+    fn shell_text(view: ViewMode, show_adjust: bool) -> String {
         RawBlowApp::settings_qa_begin();
         let mut app = RawBlowApp::for_settings_qa();
         app.view = view;
+        app.cfg.show_adjust = show_adjust;
         app.folder = Some(std::path::PathBuf::from("/tmp/rawblow-adjust-ui"));
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
@@ -4002,12 +4007,79 @@ mod tests {
 
     #[test]
     fn adjust_sliders_are_on_the_single_view_only() {
-        let single = shell_text(ViewMode::Single);
-        for label in ["노출", "색온도", "대비", "그레인"] {
-            assert!(single.contains(label), "단일 보기에 {label} 슬라이더가 있어야 한다");
+        let single = shell_text(ViewMode::Single, true);
+        for label in ["노출", "색온도", "대비", "그레인", "조정 초기화"] {
+            assert!(single.contains(label), "펼친 단일 보기에 {label}이 있어야 한다");
         }
-        let grid = shell_text(ViewMode::Grid);
+        let grid = shell_text(ViewMode::Grid, true);
         assert!(!grid.contains("색온도"), "그리드에는 조정 줄을 두지 않는다");
         assert!(!grid.contains("그레인"), "그리드에는 조정 줄을 두지 않는다");
+    }
+
+    #[test]
+    fn adjust_bar_is_folded_by_default() {
+        assert!(!rawblow_core::config::Config::default().show_adjust);
+        let single = shell_text(ViewMode::Single, false);
+        assert!(single.contains("조정"), "툴바에 조정 버튼");
+        assert!(!single.contains("색온도"), "접힌 동안 조정 줄이 없다");
+    }
+
+    /// 툴바 「조정」으로 줄을 펼치고 접는다. 접어도 조정 값은 그대로이고, 펼친 상태는 저장된다.
+    #[test]
+    fn adjust_button_toggles_the_bar_and_keeps_the_values() {
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        app.cfg.adjust.exposure = 0.5;
+        let texts = frame(&ctx, &mut app, vec![], shell);
+        assert!(!joined(&texts).contains("색온도"));
+        let btn = find(&texts, "조정")[0].center();
+        frame(&ctx, &mut app, click_at(btn), shell);
+        assert!(app.cfg.show_adjust, "누르면 펼친다");
+        let texts = frame(&ctx, &mut app, vec![], shell);
+        assert!(joined(&texts).contains("색온도"));
+        let btn = find(&texts, "조정")[0].center();
+        frame(&ctx, &mut app, click_at(btn), shell);
+        assert!(!app.cfg.show_adjust, "다시 누르면 접는다");
+        assert_eq!(app.cfg.adjust.exposure, 0.5, "접어도 조정은 남는다");
+    }
+
+    /// 조정 줄 오른쪽 끝 「조정 초기화」는 네 값을 한 번에 0으로 되돌린다. 이미 0이면 눌러도 그대로.
+    #[test]
+    fn adjust_reset_button_clears_all_four_values() {
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        app.cfg.show_adjust = true;
+        app.cfg.adjust = rawblow_core::adjust::Adjust { exposure: 0.5, temp_k: -350.0, contrast: 0.2, grain: 0.4 };
+        let texts = frame(&ctx, &mut app, vec![], shell);
+        let reset = find(&texts, "조정 초기화")[0];
+        assert!(reset.right() > SCREEN.x - 40.0, "오른쪽 끝 {reset:?}");
+        frame(&ctx, &mut app, click_at(reset.center()), shell);
+        assert!(app.cfg.adjust.is_neutral());
+        assert!(app.cfg.show_adjust, "초기화는 줄을 접지 않는다");
+    }
+
+    #[test]
+    fn kelvin_field_reads_and_writes_signed_kelvin() {
+        assert_eq!(kelvin_text(100.0), "+100K");
+        assert_eq!(kelvin_text(0.0), "0K");
+        assert_eq!(kelvin_text(-50.0), "-50K");
+        for (text, v) in [("+100K", 100.0), ("-50k", -50.0), ("100", 100.0), ("−50 K", -50.0), (" +2500 ", 2500.0)] {
+            assert_eq!(parse_kelvin(text), Some(v), "{text}");
+        }
+        for bad in ["", "K", "abc", "+", "inf", "NaN"] {
+            assert_eq!(parse_kelvin(bad), None, "{bad}");
+        }
+    }
+
+    /// 툴바에는 사진 번호·넘기기(◀ 001 / 3 ▶)를 두지 않는다 — 번호는 사진 위 HUD와 상태 바에 있다.
+    #[test]
+    fn toolbar_has_no_counter_or_arrows() {
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        let (texts, _) = run_at(&ctx, &mut app, SCREEN, vec![], |app, ctx| app.ui_toolbar(ctx));
+        let all = joined(&texts);
+        for gone in ["◀", "▶", "001 / 3"] {
+            assert!(!all.contains(gone), "툴바에 {gone}이 남았다");
+        }
     }
 }

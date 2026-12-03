@@ -715,11 +715,11 @@ mod tests {
     fn note_adjust_clamps_to_the_slider_range() {
         ctx_run(|app, ctx| {
             app.cfg.adjust.exposure = 9.0;
-            app.cfg.adjust.temperature = -4.0;
+            app.cfg.adjust.temp_k = -9000.0;
             app.cfg.adjust.grain = -1.0;
             app.note_adjust_changed(ctx, false);
             assert_eq!(app.cfg.adjust.exposure, 2.0);
-            assert_eq!(app.cfg.adjust.temperature, -1.0);
+            assert_eq!(app.cfg.adjust.temp_k, -2500.0);
             assert_eq!(app.cfg.adjust.grain, 0.0);
         });
     }

@@ -809,11 +809,10 @@ impl RawBlowApp {
         let mut do_download: Option<config::ModelSpec> = None;
 
         // 채점 대상 수(scope에 따라). 미리 계산(클로저 안에서 self 차용 회피).
-        let total_items = self.items.len();
-        let filtered_count = self.filtered().len();
-        // 바디 프로텍트 보기 필터(#138): 좌측 레일과 같은 상태. 칩은 보기 필터만 바꾼다.
-        let protected_on = self.protected_only;
-        let mut toggle_protected = false;
+        // 고급 옵션의 「읽기 전용(프로텍트)만」(#138)도 반영한 실제 분석 장수.
+        let total_items = self.cull_targets(&config::AiCullConfig { scope_all: true, ..c.clone() }).len();
+        let filtered_count = self.cull_targets(&config::AiCullConfig { scope_all: false, ..c.clone() }).len();
+        let protected_count = self.items.iter().filter(|it| it.entry.protected).count();
 
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("aicull_dim"))
@@ -979,7 +978,8 @@ impl RawBlowApp {
                     || c.use_genre
                     || c.use_sharp_ai
                     || c.use_face
-                    || c.use_object;
+                    || c.use_object
+                    || c.protected_only;
                 if !c.advanced_open && adv_active {
                     ui.label(egui::RichText::new(tr(lang, "고급 옵션이 적용 중입니다")).font(mono(9.5)).color(theme::WARN));
                 }
@@ -1164,6 +1164,20 @@ impl RawBlowApp {
                                 });
                             ui.end_row();
                         }
+                        // 읽기 전용(니콘 바디 프로텍트, #138): 범위 안에서 프로텍트 파일만 분석한다.
+                        // 메인 화면 목록은 거르지 않는다.
+                        if check_chip_resp(ui, tr(lang, "읽기 전용(프로텍트)만"), None, theme::ACCENT, c.protected_only)
+                            .on_hover_text(tr(lang, "니콘 바디 프로텍트(파일 읽기 전용) 컷만 분석합니다"))
+                            .clicked()
+                        {
+                            c.protected_only = !c.protected_only;
+                        }
+                        ui.label(
+                            egui::RichText::new(trf(lang, "이 폴더 {}장", &[&protected_count.to_string()]))
+                                .font(mono(10.0))
+                                .color(theme::INK4),
+                        );
+                        ui.end_row();
                     });
                 if cull_meta_loading {
                     ui.label(egui::RichText::new(tr(lang, "메타 수집 중… (잠시 후 목록이 채워집니다)")).font(mono(9.0)).color(theme::INK4));
@@ -1433,15 +1447,6 @@ impl RawBlowApp {
                 ) {
                     c.scope_all = i == 0;
                 }
-                // 읽기 전용(프로텍트)만(#138): 보기 필터 토글일 뿐 — 컬링 시작·범위 계산·다른 옵션은 그대로.
-                ui.horizontal_wrapped(|ui| {
-                    if check_chip_resp(ui, tr(lang, "읽기 전용(프로텍트)만"), None, theme::ACCENT, protected_on)
-                        .on_hover_text(tr(lang, "니콘 바디 프로텍트(파일 읽기 전용)만 보여 줍니다"))
-                        .clicked()
-                    {
-                        toggle_protected = true;
-                    }
-                });
 
                                     }); // body inner Frame
                             }); // body ScrollArea
@@ -1497,9 +1502,6 @@ impl RawBlowApp {
         }
         // 편집한 설정은 매 프레임 cfg에 반영(영속화는 시작/취소 시).
         self.cfg.ai_cull = c;
-        if toggle_protected {
-            self.apply_protected_filter(!self.protected_only);
-        }
         if do_cancel {
             let _ = config::save(&self.cfg);
             self.ai_cull_open = false;
@@ -1545,17 +1547,21 @@ impl RawBlowApp {
     /// 노출·초점·기울기를 채점하고(AF 옵션 시 합초 측거점 영역), `ai`+모델이 있으면 CLIP-IQA
     /// 미적 점수도 낸다. 워커마다 자기 세션(intra=1)을 써서 코어를 꽉 채우는 게 최고 처리량
     /// (M1 Max 실측: ViT-B/32 55→190 img/s, ViT-L/14 5.6→12.5 img/s). 진행률은 원자 카운터로.
+    /// 컬링할 항목(원본 인덱스). 범위(전체·현재 필터) 안에서, 고급 옵션 「읽기 전용(프로텍트)만」(#138)이
+    /// 켜져 있으면 프로텍트 파일만 남긴다. 메인 화면 필터는 바꾸지 않는다.
+    pub(super) fn cull_targets(&self, cfg: &config::AiCullConfig) -> Vec<usize> {
+        let base: Vec<usize> = if cfg.scope_all { (0..self.items.len()).collect() } else { self.filtered() };
+        base.into_iter().filter(|&r| !cfg.protected_only || self.items[r].entry.protected).collect()
+    }
+
     pub(super) fn start_ai_cull(&mut self) {
         let cfg = self.cfg.ai_cull.clone();
         let mut criteria = cfg.criteria();
         let use_af = cfg.use_af_focus && cfg.use_focus;
         // top_n: 미적 채점 대상과 캐시 재사용 판단(점수가 필요한 컷인지)에 쓴다.
         let top_n = cfg.top_n;
-        let targets: Vec<(usize, PathBuf)> = if cfg.scope_all {
-            self.items.iter().enumerate().map(|(i, it)| (i, it.entry.display.clone())).collect()
-        } else {
-            self.filtered().into_iter().map(|r| (r, self.items[r].entry.display.clone())).collect()
-        };
+        let targets: Vec<(usize, PathBuf)> =
+            self.cull_targets(&cfg).into_iter().map(|r| (r, self.items[r].entry.display.clone())).collect();
         let total = targets.len();
 
         // 미적 모델: GPU 모드면 RN50 fp32 + CoreML/WebGPU, 아니면 선택 백본 int8 + CPU.

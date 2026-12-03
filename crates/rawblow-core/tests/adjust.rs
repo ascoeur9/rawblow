@@ -41,16 +41,32 @@ fn exposure_above_the_slider_matches_plus_two() {
 }
 
 #[test]
-fn temperature_warms_by_raising_red_and_lowering_blue() {
+fn temperature_in_kelvin_warms_when_raised_and_cools_when_lowered() {
     let src = px([128, 128, 128], 255);
-    let adj = Adjust { temperature: 1.0, ..Default::default() };
-    let out = display_rgba(&src, adj, false);
-    assert_eq!(out[0], 160, "R");
-    assert_eq!(out[1], 128, "G는 그대로");
-    assert_eq!(out[2], 96, "B");
-    let cold = Adjust { temperature: -1.0, ..Default::default() };
-    let c = display_rgba(&src, cold, false);
-    assert!(c[0] < 128 && c[2] > 128, "음수는 차갑게");
+    let warm = display_rgba(&src, Adjust { temp_k: 1000.0, ..Default::default() }, false);
+    assert!(warm[0] > 128 && warm[2] < 128, "+1000K는 따뜻하게: {warm:?}");
+    assert_eq!(warm[1], 128, "G는 그대로");
+    let cold = display_rgba(&src, Adjust { temp_k: -1000.0, ..Default::default() }, false);
+    assert!(cold[0] < 128 && cold[2] > 128, "−1000K는 차갑게: {cold:?}");
+    assert_eq!(cold[1], 128);
+    // 차이가 클수록 더 많이 바뀐다.
+    let more = display_rgba(&src, Adjust { temp_k: 2500.0, ..Default::default() }, false);
+    assert!(more[0] > warm[0] && more[2] < warm[2]);
+}
+
+#[test]
+fn temperature_steps_are_monotonic_and_small_steps_are_gentle() {
+    use rawblow_core::adjust::temp_gains;
+    assert_eq!(temp_gains(0.0), (1.0, 1.0));
+    let (r50, b50) = temp_gains(50.0);
+    assert!(r50 > 1.0 && r50 < 1.01 && b50 < 1.0 && b50 > 0.99, "+50K는 아주 조금: {r50} {b50}");
+    let mut prev = temp_gains(-2500.0);
+    for k in (-2400..=2500).step_by(100) {
+        let g = temp_gains(k as f32);
+        assert!(g.0 > prev.0 && g.1 < prev.1, "{k}K에서 단조 증가가 깨짐");
+        prev = g;
+    }
+    assert_eq!(temp_gains(9000.0), temp_gains(2500.0), "범위 밖은 한계값");
 }
 
 #[test]
@@ -85,7 +101,7 @@ fn non_finite_adjustment_matches_the_original() {
     let src = px([40, 50, 60], 255);
     let adj = Adjust {
         exposure: f32::NAN,
-        temperature: f32::INFINITY,
+        temp_k: f32::INFINITY,
         contrast: f32::NEG_INFINITY,
         grain: f32::NAN,
     };
@@ -98,11 +114,19 @@ fn missing_config_field_is_neutral_and_roundtrips() {
     assert!(cfg.adjust.is_neutral());
     let mut cfg = Config::default();
     cfg.adjust.exposure = -1.5;
-    cfg.adjust.temperature = 0.25;
+    cfg.adjust.temp_k = -350.0;
     cfg.adjust.contrast = 0.5;
     cfg.adjust.grain = 0.3;
     let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
     assert_eq!(back.adjust, cfg.adjust);
+}
+
+#[test]
+fn old_unitless_temperature_is_dropped() {
+    // v0.7.1 시험판은 −1~+1 「temperature」를 저장했다. 켈빈 값으로 잘못 읽지 않는다.
+    let cfg: Config = serde_json::from_str(r#"{"adjust":{"exposure":0.5,"temperature":0.9}}"#).unwrap();
+    assert_eq!(cfg.adjust.exposure, 0.5);
+    assert_eq!(cfg.adjust.temp_k, 0.0);
 }
 
 #[test]

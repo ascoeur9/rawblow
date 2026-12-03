@@ -256,6 +256,11 @@ pub struct AiCullConfig {
     pub use_object: bool,
     pub object_class: String,
 
+    // ───── 분석 대상 제한(#138) ─────
+    /// 읽기 전용(니콘 바디 프로텍트) 파일만 분석한다. 범위(전체·현재 필터) 안에서 한 번 더 거른다.
+    /// 보기 필터가 아니라 컬링 대상만 줄인다 — 메인 화면 목록은 그대로.
+    pub protected_only: bool,
+
     // ───── 다이얼로그 표시 상태(#70) ─────
     /// '고급 옵션' 섹션 펼침 여부. 기본 접힘(옛 설정 파일도 컨테이너 serde(default)로 false).
     /// 접혀 있어도 켜 둔 고급 옵션 값은 계속 적용된다(다이얼로그가 경고 줄로 알림).
@@ -322,6 +327,7 @@ impl Default for AiCullConfig {
             use_eyes_open: false,
             use_object: false,
             object_class: String::new(),
+            protected_only: false,
             advanced_open: false,
         }
     }
@@ -716,6 +722,9 @@ pub struct Config {
     /// 사진별 값은 `session.json`에 두지 않는다.
     #[serde(default)]
     pub adjust: crate::adjust::Adjust,
+    /// 단일 보기 툴바 아래 조정 줄을 펼쳐 두는지(#130). 접어도 조정 값은 계속 적용된다. 기본 접힘.
+    #[serde(default)]
+    pub show_adjust: bool,
 }
 
 impl Default for Config {
@@ -753,6 +762,7 @@ impl Default for Config {
             guides: crate::guides::GuidePreset::Off,
             guide_custom: crate::guides::GuideCustom::default(),
             adjust: crate::adjust::Adjust::default(), // 표시 조정(#130). 기본은 픽셀 불변.
+            show_adjust: false,
         }
     }
 }
