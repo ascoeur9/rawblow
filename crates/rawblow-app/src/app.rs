@@ -8,6 +8,7 @@ use eframe::egui;
 use egui::{Align, Align2, Color32, Layout, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 use rawblow_core::cache;
 use rawblow_core::config::{self, AiCullTarget, ClipIqaBackbone, Config, Lang, TransferDestMode, ViewCarry};
+use rawblow_core::shortcut::{Resolve, ShortcutAction};
 use rawblow_core::guides::GuidePreset;
 use rawblow_core::quality::Verdict;
 use rawblow_core::meta::{read_exif, ExifInfo};
@@ -222,12 +223,14 @@ pub struct RawBlowApp {
     // 항목(real)별 디코딩 누적 실패 횟수(#64). decode_dead()가 3 이상을 영구 손상으로 간주.
     decode_fails: std::collections::HashMap<usize, u8>,
     histo: std::collections::HashMap<usize, Histo>,
-    /// 단일 보기 프리뷰의 디코드 RGBA(#125). 룩을 바꿔도 다시 디코드하지 않으려고 둔다.
+    /// 단일 보기 프리뷰의 디코드 RGBA(#125). 룩이나 표시 조정(#130)을 바꿔도 다시 디코드하지 않으려고 둔다.
     /// 썸네일은 넣지 않는다.
     look_src: std::collections::HashMap<usize, LookSrc>,
-    /// 룩이나 `\` 비교가 바뀐 세대.
+    /// 룩·표시 조정(#130)이나 `\` 비교가 바뀐 세대.
     look_gen: u64,
-    /// `\`를 누르고 있는 동안 룩을 끈다(#125).
+    /// 드래그 중인 조정값을 놓을 때 저장하고 이웃 텍스처에도 반영한다.
+    adjust_drag_pending: bool,
+    /// `\`를 누르고 있는 동안 룩과 표시 조정(#130)을 끈다(#125).
     look_compare: bool,
     /// `(이름\n경로, 파싱된 LUT)`. 키가 같으면 파일을 다시 읽지 않는다.
     look_cache: Option<(String, Option<rawblow_core::lut::Lut3d>)>,
@@ -498,6 +501,7 @@ impl RawBlowApp {
             histo: std::collections::HashMap::new(),
             look_src: std::collections::HashMap::new(),
             look_gen: 0,
+            adjust_drag_pending: false,
             look_compare: false,
             look_cache: None,
             lut_files: Vec::new(),
@@ -722,6 +726,7 @@ impl RawBlowApp {
             histo: std::collections::HashMap::new(),
             look_src: std::collections::HashMap::new(),
             look_gen: 0,
+            adjust_drag_pending: false,
             look_compare: false,
             look_cache: None,
             lut_files: Vec::new(),
@@ -1920,6 +1925,10 @@ impl RawBlowApp {
         } else {
             self.ui_shell(ctx);
         }
+        // 드래그 도중 그리드 등으로 전환하면 슬라이더가 해제 이벤트를 받지 못한다.
+        if self.adjust_drag_pending && ctx.dragged_id().is_none() {
+            self.finish_adjust_drag(ctx);
+        }
         let id = egui::Id::new(views::LOOK_MENU_ID);
         if !self.look_button_drawn && ctx.memory(|m| m.is_popup_open(id)) {
             ctx.memory_mut(|m| m.close_popup());
@@ -2040,115 +2049,39 @@ impl RawBlowApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if text_input_focused(ctx) {
+            return;
+        }
         // 룩 메뉴가 열려 있으면 Esc는 메뉴만 닫고(팝업이 직접 받는다) 휠로 사진을 넘기지 않는다.
         // input 클로저 안에서 memory를 읽지 않으려고 먼저 읽는다. any_popup_open은 쓰지 않는다 —
         // 다른 팝업(콤보 등)까지 Esc·휠을 막을 이유는 없다.
         let look_menu_open = ctx.memory(|m| m.is_popup_open(egui::Id::new(views::LOOK_MENU_ID)));
-        let (keys, modifiers, scroll) = ctx.input(|i| {
-            (
-                i.keys_down.clone(),
-                i.modifiers,
-                i.raw_scroll_delta.y,
-            )
-        });
-        let _ = keys;
+        let (modifiers, scroll) = ctx.input(|i| (i.modifiers, i.raw_scroll_delta.y));
 
+        // 키로 실행되는 동작은 고정 키(아래 화살표·Esc와 루프 밖 Enter·?·F1) 아니면 저장된 맵 하나다(#123).
+        // 맵은 한 키에 동작 하나라 겹쳐 실행되거나 둘 다 막히는 키가 없다.
         ctx.input(|i| {
             use egui::Key;
             for ev in &i.events {
-                if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
-                    let cmd = modifiers.command;
-                    match key {
-                        // 그리드: ←/→ = ±1, ↑/↓ = ±한 행(cols). 단일뷰: 모두 ±1.
-                        Key::ArrowRight => self.nav(1),
-                        Key::ArrowLeft => self.nav(-1),
-                        Key::ArrowDown => {
-                            let d = self.row_step();
-                            self.nav(d);
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else {
+                    continue;
+                };
+                if has_unsupported_macos_ctrl(*modifiers) {
+                    continue;
+                }
+                match key {
+                    // 그리드: ←/→ = ±1, ↑/↓ = ±한 행(cols). 단일뷰: 모두 ±1.
+                    Key::ArrowRight => self.nav(1),
+                    Key::ArrowLeft => self.nav(-1),
+                    Key::ArrowDown => self.nav(self.row_step()),
+                    Key::ArrowUp => self.nav(-self.row_step()),
+                    Key::Escape if !look_menu_open => self.fullscreen = false,
+                    // Enter·?·F1은 루프 아래에서 소비한다. Tab·화면 배율 키는 egui가 쓴다.
+                    _ if shortcut_key_locked(*key, *modifiers) => {}
+                    _ => {
+                        if let Resolve::One(action) = self.cfg.shortcuts.resolve(&chord_from_key(*key, *modifiers)) {
+                            self.apply_shortcut(action);
                         }
-                        Key::ArrowUp => {
-                            let d = self.row_step();
-                            self.nav(-d);
-                        }
-                        Key::Q => self.set_label(Label::Pick),
-                        Key::W => self.set_label(Label::Hold),
-                        Key::E if cmd => self.open_transfer(), // Ctrl/⌘E 전송
-                        Key::E => self.set_label(Label::Reject),
-                        Key::R => self.set_label(Label::Unrated),
-                        // 컬러 태그(#27): Shift+1~5 = 5색(Red/Yellow/Green/Blue/Purple), Shift+0 = 해제.
-                        // 별점(1~5)·라벨(QWER)과 독립. shift 아래 별점 arm보다 먼저 와야 가로채진다.
-                        Key::Num1 if modifiers.shift && !cmd => self.set_tag(ColorTag::Orange),
-                        Key::Num2 if modifiers.shift && !cmd => self.set_tag(ColorTag::Pink),
-                        Key::Num3 if modifiers.shift && !cmd => self.set_tag(ColorTag::Teal),
-                        Key::Num4 if modifiers.shift && !cmd => self.set_tag(ColorTag::Blue),
-                        Key::Num5 if modifiers.shift && !cmd => self.set_tag(ColorTag::Purple),
-                        Key::Num0 if modifiers.shift && !cmd => self.set_tag(ColorTag::None),
-                        // 별점(#23): 1~5로 지정, `(백틱)으로 해제. 라벨(QWER)과 독립·중복 사용 가능.
-                        // !cmd 가드: ⌘/Ctrl+숫자(타 앱 탭 전환 습관 등)가 실수로 별점을 매기지 않게.
-                        Key::Num1 if !cmd => self.set_stars(1, true),
-                        Key::Num2 if !cmd => self.set_stars(2, true),
-                        Key::Num3 if !cmd => self.set_stars(3, true),
-                        Key::Num4 if !cmd => self.set_stars(4, true),
-                        Key::Num5 if !cmd => self.set_stars(5, true),
-                        Key::Backtick if !cmd => self.set_stars(0, true),
-                        Key::T => {
-                            self.view = match self.view {
-                                ViewMode::Single => ViewMode::Grid,
-                                ViewMode::Grid => ViewMode::Single,
-                            }
-                        }
-                        Key::I => self.show_exif = !self.show_exif,
-                        Key::H => self.show_hist = !self.show_hist,
-                        // 구도 보조선(#90). 단일 보기에서만 그려지고, 선택은 앱 설정에 남는다.
-                        Key::CloseBracket if !cmd && !modifiers.shift => self.cycle_guides(),
-                        // GPS 미니 지도(#38) / AF 포인트(#37): 토글 즉시 저장(요구: 설정 유지).
-                        Key::M => {
-                            self.show_map = !self.show_map;
-                            self.cfg.show_map = self.show_map;
-                            let _ = config::save(&self.cfg);
-                        }
-                        Key::A => {
-                            self.show_af = !self.show_af;
-                            self.cfg.show_af = self.show_af;
-                            let _ = config::save(&self.cfg);
-                        }
-                        // 컬링 되돌리기(#78): Ctrl/⌘Z = 취소, Ctrl/⌘⇧Z·Ctrl/⌘Y = 재실행.
-                        // cmd 가드가 있어 아래 plain Z(확대 토글)와 겹치지 않는다(위가 먼저 매칭).
-                        Key::Z if cmd && modifiers.shift => self.redo(),
-                        Key::Z if cmd => self.undo(),
-                        Key::Y if cmd => self.redo(),
-                        Key::Space | Key::Z => {
-                            // 창맞춤 ↔ 1:1 토글. 1:1은 **실측**(원본 1픽셀 = 화면 1픽셀)이다(#48).
-                            if self.fit {
-                                self.request_one_to_one();
-                                self.pan = Vec2::ZERO;
-                                // #49: AF 포인트 표시 중이면 측거점 기준으로 확대(photo_view가 pan 보정).
-                                self.af_zoom_pending = self.show_af;
-                            } else {
-                                self.fit = true;
-                                self.pan = Vec2::ZERO;
-                                self.af_zoom_pending = false;
-                            }
-                        }
-                        Key::D => self.full_raw = !self.full_raw, // ORIG(원본 보기) 토글
-                        Key::F => {
-                            let next = self.filter.next();
-                            self.apply_label_filter(next);
-                        }
-                        Key::G => self.jump_open = true,
-                        Key::B if self.view == ViewMode::Grid => {
-                            self.bulk_open = true;
-                            self.bulk_searched = false;
-                            self.bulk_hits.clear();
-                        }
-                        Key::F11 => self.fullscreen = !self.fullscreen,
-                        Key::Escape if !look_menu_open => self.fullscreen = false,
-                        Key::O if cmd => self.pick_folder(),
-                        // 전송 Enter(#63)와 단축키 치트시트 열기(#66, F1·?·⇧/)는 이 이벤트 루프에서
-                        // 처리하지 않고 아래에서 consume_key로 "소비"한다 — 소비하지 않으면 같은
-                        // 프레임에 새로 열린 다이얼로그/오버레이가 그 키를 다시 읽어 열림과 동시에
-                        // 시작/닫힘이 일어난다. (자세한 이유는 루프 종료 뒤 주석 참조.)
-                        _ => {}
                     }
                 }
             }
@@ -2182,6 +2115,83 @@ impl RawBlowApp {
             } else if scroll > 1.0 {
                 self.advance(-1);
             }
+        }
+    }
+
+    /// 저장된 단축키 하나(#123). 키 판정은 `ShortcutMap`이 끝낸 뒤라 여기서는 동작만 실행한다.
+    fn apply_shortcut(&mut self, action: ShortcutAction) {
+        match action {
+            ShortcutAction::Pick => self.set_label(Label::Pick),
+            ShortcutAction::Hold => self.set_label(Label::Hold),
+            ShortcutAction::Reject => self.set_label(Label::Reject),
+            ShortcutAction::Clear => self.set_label(Label::Unrated),
+            ShortcutAction::Star1 => self.set_stars(1, true),
+            ShortcutAction::Star2 => self.set_stars(2, true),
+            ShortcutAction::Star3 => self.set_stars(3, true),
+            ShortcutAction::Star4 => self.set_stars(4, true),
+            ShortcutAction::Star5 => self.set_stars(5, true),
+            ShortcutAction::StarClear => self.set_stars(0, true),
+            ShortcutAction::Tag1 => self.set_tag(ColorTag::Orange),
+            ShortcutAction::Tag2 => self.set_tag(ColorTag::Pink),
+            ShortcutAction::Tag3 => self.set_tag(ColorTag::Teal),
+            ShortcutAction::Tag4 => self.set_tag(ColorTag::Blue),
+            ShortcutAction::Tag5 => self.set_tag(ColorTag::Purple),
+            ShortcutAction::TagClear => self.set_tag(ColorTag::None),
+            ShortcutAction::ToggleView => {
+                self.view = match self.view {
+                    ViewMode::Single => ViewMode::Grid,
+                    ViewMode::Grid => ViewMode::Single,
+                }
+            }
+            ShortcutAction::Fit => {
+                // 창맞춤 ↔ 1:1 토글. 1:1은 실측(원본 1픽셀 = 화면 1픽셀)이다(#48).
+                if self.fit {
+                    self.request_one_to_one();
+                    self.pan = Vec2::ZERO;
+                    // #49: AF 포인트 표시 중이면 측거점 기준으로 확대(photo_view가 pan 보정).
+                    self.af_zoom_pending = self.show_af;
+                } else {
+                    self.fit = true;
+                    self.pan = Vec2::ZERO;
+                    self.af_zoom_pending = false;
+                }
+            }
+            ShortcutAction::FullRaw => self.full_raw = !self.full_raw,
+            ShortcutAction::Exif => self.show_exif = !self.show_exif,
+            ShortcutAction::Histogram => self.show_hist = !self.show_hist,
+            ShortcutAction::Filter => {
+                let next = self.filter.next();
+                self.apply_label_filter(next);
+            }
+            ShortcutAction::Transfer => self.open_transfer(),
+            ShortcutAction::OpenFolder => self.pick_folder(),
+            ShortcutAction::Jump => self.jump_open = true,
+            // 그리드 보기에서만 연다(툴바 「일괄」 버튼도 그리드에만 있다).
+            ShortcutAction::Bulk => {
+                if self.view == ViewMode::Grid {
+                    self.bulk_open = true;
+                    self.bulk_searched = false;
+                    self.bulk_hits.clear();
+                }
+            }
+            // 구도 보조선(#90). 단일 보기에서만 그려지고, 선택은 앱 설정에 남는다.
+            ShortcutAction::Guides => self.cycle_guides(),
+            // 누르고 있는 동안만이라 눌림이 아니라 poll_look_compare가 매 프레임 읽는다.
+            ShortcutAction::LookCompare => {}
+            ShortcutAction::Fullscreen => self.fullscreen = !self.fullscreen,
+            // GPS 미니 지도(#38) / AF 포인트(#37): 토글 즉시 저장.
+            ShortcutAction::Map => {
+                self.show_map = !self.show_map;
+                self.cfg.show_map = self.show_map;
+                let _ = config::save(&self.cfg);
+            }
+            ShortcutAction::Af => {
+                self.show_af = !self.show_af;
+                self.cfg.show_af = self.show_af;
+                let _ = config::save(&self.cfg);
+            }
+            ShortcutAction::Undo => self.undo(),
+            ShortcutAction::Redo => self.redo(),
         }
     }
 
@@ -2222,9 +2232,14 @@ impl RawBlowApp {
                             .color(theme::INK3),
                     );
                     ui.add_space(28.0);
+                    // 키는 저장된 단축키(#123). 키 없음이면 이름만.
+                    let open_label = match first_key_caption(&self.cfg.shortcuts, ShortcutAction::OpenFolder) {
+                        Some(key) => format!("  {}  {}  ", tr(lang, "폴더 열기"), key),
+                        None => format!("  {}  ", tr(lang, "폴더 열기")),
+                    };
                     if ui
                         .add(egui::Button::new(
-                            egui::RichText::new(format!("  {}  {}O  ", tr(lang, "폴더 열기"), cmd_key())).color(Color32::from_rgb(0x0a, 0x14, 0x20)),
+                            egui::RichText::new(open_label).color(Color32::from_rgb(0x0a, 0x14, 0x20)),
                         ).fill(theme::ACCENT))
                         .clicked()
                     {
@@ -2426,6 +2441,29 @@ mod tests {
         app.view = super::ViewMode::Grid;
         app.grid_cols = 4;
         app
+    }
+
+    #[test]
+    fn protected_only_narrows_cull_targets_without_touching_the_view() {
+        use rawblow_core::model::Filter;
+        // 4장마다 프로텍트 → [0,4,8]. 라벨 Pick은 [0,3,6,9].
+        let mut app = filter_app(10);
+        for (i, it) in app.items.iter_mut().enumerate() {
+            it.entry.protected = i % 4 == 0;
+        }
+        let mut c = app.cfg.ai_cull.clone();
+        c.scope_all = true;
+        c.protected_only = false;
+        assert_eq!(app.cull_targets(&c).len(), 10);
+        c.protected_only = true;
+        assert_eq!(app.cull_targets(&c), vec![0, 4, 8], "전체 범위 안에서 프로텍트만");
+        assert_eq!(app.filtered().len(), 10, "메인 화면 목록은 그대로");
+        assert!(!app.any_filter_active(), "보기 필터가 아니다");
+        app.apply_label_filter(Filter::Pick);
+        c.scope_all = false;
+        assert_eq!(app.cull_targets(&c), vec![0], "현재 필터 범위와 함께 AND");
+        c.protected_only = false;
+        assert_eq!(app.cull_targets(&c), vec![0, 3, 6, 9]);
     }
 
     #[test]

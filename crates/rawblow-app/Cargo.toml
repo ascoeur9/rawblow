@@ -64,3 +64,8 @@ env_logger = "0.11"
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 # sha256 검증(모델 다운로드, #50).
 sha2 = { version = "0.10", optional = true }
+
+# objc 0.2의 msg_send!가 `feature = "cargo-clippy"`를 검사함(macos_color.rs). 모듈의
+# #![allow(unexpected_cfgs)]가 rustc 1.96 clippy에서는 먹지 않아 크레이트 단위로 알려 둠.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
