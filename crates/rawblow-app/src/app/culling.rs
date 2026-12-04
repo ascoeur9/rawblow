@@ -1419,14 +1419,22 @@ impl RawBlowApp {
                         ui.label(egui::RichText::new(tr(lang, "좋음 → 선택(Pick) · 탈락 → 제외(Reject)")).font(mono(10.5)).color(theme::INK4));
                     }
                     AiCullTarget::Stars => {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(tr(lang, "좋음")).font(mono(11.0)).color(theme::INK3));
-                            ui.add(egui::Slider::new(&mut c.good_stars, 0..=5).suffix("★"));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(tr(lang, "탈락")).font(mono(11.0)).color(theme::INK3));
-                            ui.add(egui::Slider::new(&mut c.bad_stars, 0..=5).suffix("★"));
-                        });
+                        // 색 태그와 같은 칩 줄(#143). 별점에 「0점」은 없으므로 0은 「지정 안 함」(무별점)으로 보인다.
+                        for (row, stars) in [(tr(lang, "좋음"), &mut c.good_stars), (tr(lang, "탈락"), &mut c.bad_stars)] {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(row).font(mono(11.0)).color(theme::INK3));
+                                for n in 0..=5u8 {
+                                    let label = if n == 0 { tr(lang, "지정 안 함").to_string() } else { format!("★{n}") };
+                                    let mut resp = check_chip_resp(ui, &label, None, theme::ACCENT, *stars == n);
+                                    if n == 0 {
+                                        resp = resp.on_hover_text(tr(lang, "별점 없이 둡니다 — 이미 매긴 별점도 지워집니다"));
+                                    }
+                                    if resp.clicked() {
+                                        *stars = n;
+                                    }
+                                }
+                            });
+                        }
                     }
                     AiCullTarget::Tag => {
                         ui.horizontal_wrapped(|ui| {

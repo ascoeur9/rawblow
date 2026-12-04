@@ -4183,6 +4183,36 @@ mod tests {
         assert!(joined(&texts).contains("검사 항목을 하나 이상 켜세요."));
     }
 
+    /// #143: 결과 지정 「별점」은 슬라이더가 아니라 색 태그처럼 칩 줄. 좋음·탈락 줄마다
+    /// 「지정 안 함」(0) + ★1~★5, 누른 칩이 그 값이 된다.
+    #[test]
+    fn ai_cull_star_result_is_chosen_with_chips() {
+        use rawblow_core::config::AiCullTarget;
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        app.cfg.ai_cull.target = AiCullTarget::Stars;
+        app.cfg.ai_cull.good_stars = 5;
+        app.cfg.ai_cull.bad_stars = 1;
+        let texts = ai_cull_texts(&ctx, &mut app, vec![]);
+        let all = joined(&texts);
+        assert!(!all.contains("5★") && !all.contains("0★"), "슬라이더 값 글자가 없어야 한다");
+        let none = find(&texts, "지정 안 함");
+        assert_eq!(none.len(), 2, "좋음·탈락 줄마다 「지정 안 함」");
+        for n in 1..=5 {
+            assert_eq!(find(&texts, &format!("★{n}")).len(), 2, "★{n} 칩이 두 줄에");
+        }
+        // 좋음 줄 「지정 안 함」 → 0.
+        let good_none = *none[0];
+        ai_cull_texts(&ctx, &mut app, click_at(good_none.center()));
+        assert_eq!((app.cfg.ai_cull.good_stars, app.cfg.ai_cull.bad_stars), (0, 1));
+        // 탈락 줄(아래) ★3 → 3.
+        let texts = ai_cull_texts(&ctx, &mut app, vec![]);
+        let bad3 = **find(&texts, "★3").iter().max_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+        assert!(bad3.top() > good_none.top(), "탈락 줄은 좋음 줄 아래");
+        ai_cull_texts(&ctx, &mut app, click_at(bad3.center()));
+        assert_eq!((app.cfg.ai_cull.good_stars, app.cfg.ai_cull.bad_stars), (0, 3));
+    }
+
     #[test]
     fn kelvin_field_reads_and_writes_signed_kelvin() {
         assert_eq!(kelvin_text(100.0), "+100K");
