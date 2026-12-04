@@ -885,7 +885,23 @@ impl RawBlowApp {
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
 
-                section_label(ui, tr(lang, "검사"));
+                // 「검사」 캡션 줄 오른쪽 끝에 「모두 해제」(#142): 검사 칩과 고급 옵션(접혀 있어도)을
+                // 한 번에 꺼 아무것도 선택되지 않은 상태로. 켜진 게 없으면 비활성.
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr(lang, "검사")).font(prop(10.0)).color(theme::INK3));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let clear = egui::Button::new(egui::RichText::new(tr(lang, "모두 해제")).font(prop(11.0)));
+                        if ui
+                            .add_enabled(c.any_enabled(), clear)
+                            .on_hover_text(tr(lang, "검사와 고급 옵션을 모두 끕니다 (결과 지정·범위는 그대로)"))
+                            .clicked()
+                        {
+                            c.clear_all_checks();
+                        }
+                    });
+                });
+                ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
                     // 검사 칩 툴팁(#70): ML 용어 없이 무엇을 걸러내는지 한 줄로.
                     if check_chip_resp(ui, tr(lang, "초점(선명도)"), None, theme::ACCENT, c.use_focus)
@@ -1683,6 +1699,8 @@ impl RawBlowApp {
             || cfg.use_shutter_min
             || !cfg.camera_contains.trim().is_empty()
             || !cfg.lens_contains.trim().is_empty();
+        // 픽셀을 보는 검사가 없으면(「읽기 전용(프로텍트)만」·메타 필터·연사만 켠 실행) 디코딩을 건너뛴다(#142).
+        let need_pixels = cull_needs_pixels(criteria, need_face, need_sharp, need_object, need_dhash);
         let targets = std::sync::Arc::new(targets);
 
         // 캐시 서명: 검사 신호 + AF + 디코드 해상도 + 모델 식별자(임계값은 제외 → 임계만 바꿔
@@ -1780,6 +1798,21 @@ impl RawBlowApp {
                             break;
                         }
                         let (real, path) = &targets[idx];
+                        if !need_pixels {
+                            // 디코딩 없이 빈 보고서로 판정(켠 검사가 없으니 「좋음」). 디코딩해도 같은
+                            // 빈 보고서가 나오므로 결과는 같고, 열 수 없는 파일도 빠지지 않는다.
+                            // 캐시는 읽지도 쓰지도 않는다(저장할 계산이 없다).
+                            let report = rawblow_core::quality::QualityReport::empty();
+                            if let Ok(mut g) = results.lock() {
+                                g.push((*real, cv_only.verdict(&report), None));
+                            }
+                            let ex = cull_extra(&report, None, path, need_meta);
+                            if let Ok(mut m) = extras.lock() {
+                                m.insert(*real, ex);
+                            }
+                            progress.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
                         // 캐시 적중: 같은 파일(mtime)·같은 설정(sig)이면 보고서 재사용(디코드/추론 생략).
                         // 이번에 필요한 미적 점수가 빠진 보고서는 미스로 본다(cull_cache_usable).
@@ -2309,6 +2342,19 @@ const AI_DETECT_EDGE: u32 = 640;
 ///   그 외 256(노출은 해상도 무관, 미적은 224만 필요). 256은 썸네일(≤384) 경로라 EXIF 썸네일(~160px)이
 ///   쓰여 검출기가 작은 얼굴·객체를 놓치고 탈락시킨다. AI 선명도(CLIP 224)도 썸네일 확대본이면 흐리게 잰다.
 ///   640이면 HEIC도 요청의 75% 미만인 작은 썸네일 항목(heif.rs)을 건너뛴다.
+/// 이번 실행에 사진을 디코딩해야 하는가(#142). 픽셀을 보는 것은 초점·노출·수평·미적 채점,
+/// 얼굴·AI 선명도·객체 검출(모델이 있을 때만 켜짐), 시각 중복(dHash)뿐이다. 메타 필터·연사·
+/// 「읽기 전용(프로텍트)만」은 EXIF·파일 속성만 본다 — 연사 순위의 선명도도 초점 검사를 꺼 두면 0이다.
+pub(super) fn cull_needs_pixels(
+    criteria: rawblow_core::quality::CullCriteria,
+    face: bool,
+    sharp_ai: bool,
+    object: bool,
+    dhash: bool,
+) -> bool {
+    criteria.use_focus || criteria.use_exposure || criteria.use_tilt || criteria.use_aesthetic || face || sharp_ai || object || dhash
+}
+
 pub(super) fn cull_decode_edge(focus: bool, tilt: bool, face: bool, sharp_ai: bool, object: bool) -> u32 {
     if focus {
         AI_CULL_EDGE
@@ -2683,6 +2729,84 @@ mod tests {
         for order in [[2, 3, 0, 4, 1], [4, 3, 2, 1, 0], [1, 4, 0, 3, 2]] {
             assert_eq!(run(&order), sorted, "결과 순서 {order:?}");
         }
+    }
+
+    /// #142: 「읽기 전용(프로텍트)만」 하나만 켠 실행. 대상은 프로텍트 컷뿐이고, 켠 검사가 없으니
+    /// 판정은 전부 「좋음」(검사 목록이 비면 CullCriteria::verdict가 Good) — 프로텍트 컷은 Pick,
+    /// 나머지는 원래 분류 그대로.
+    #[test]
+    fn protected_only_run_picks_every_protected_shot_and_leaves_the_rest() {
+        use rawblow_core::model::Label::{Pick, Reject, Unrated};
+        use rawblow_core::quality::Verdict;
+        let mut app = cull_app(5);
+        for i in [1, 3] {
+            app.items[i].entry.protected = true;
+        }
+        app.items[0].entry.label = Reject;
+        let mut cfg = rawblow_core::config::AiCullConfig::default();
+        cfg.clear_all_checks();
+        cfg.protected_only = true;
+        cfg.scope_all = true;
+        cfg.target = rawblow_core::config::AiCullTarget::Label;
+        assert!(cfg.any_enabled());
+        let cr = cfg.criteria();
+        assert!(!(cr.use_focus || cr.use_exposure || cr.use_tilt || cr.use_aesthetic), "켠 검사가 없다");
+        let targets = app.cull_targets(&cfg);
+        assert_eq!(targets, vec![1, 3]);
+        let results = targets.iter().map(|&r| (r, Verdict::Good, None)).collect();
+        app.apply_cull_verdicts(results, Default::default(), 0, cfg);
+        let labels: Vec<_> = app.items.iter().map(|it| it.entry.label).collect();
+        assert_eq!(labels, vec![Reject, Pick, Unrated, Pick, Unrated]);
+    }
+
+    /// #142: 픽셀을 보는 검사가 없으면 디코딩하지 않는다. 메타 필터·연사·프로텍트는 픽셀이 필요 없다.
+    #[test]
+    fn only_pixel_checks_need_decoding() {
+        use super::cull_needs_pixels;
+        let none = rawblow_core::quality::CullCriteria {
+            use_focus: false,
+            use_exposure: false,
+            use_tilt: false,
+            use_aesthetic: false,
+            ..rawblow_core::config::AiCullConfig::default().criteria()
+        };
+        assert!(!cull_needs_pixels(none, false, false, false, false), "프로텍트·메타·연사만이면 디코딩 없음");
+        for c in [
+            rawblow_core::quality::CullCriteria { use_focus: true, ..none },
+            rawblow_core::quality::CullCriteria { use_exposure: true, ..none },
+            rawblow_core::quality::CullCriteria { use_tilt: true, ..none },
+            rawblow_core::quality::CullCriteria { use_aesthetic: true, ..none },
+        ] {
+            assert!(cull_needs_pixels(c, false, false, false, false));
+        }
+        assert!(cull_needs_pixels(none, true, false, false, false), "얼굴");
+        assert!(cull_needs_pixels(none, false, true, false, false), "AI 선명도");
+        assert!(cull_needs_pixels(none, false, false, true, false), "객체");
+        assert!(cull_needs_pixels(none, false, false, false, true), "시각 중복");
+    }
+
+    /// #142: 「읽기 전용(프로텍트)만」 실행은 디코딩을 건너뛴다 — 열 수 없는 경로(Z:/cull/…)여도
+    /// 프로텍트 컷이 모두 「좋음」으로 돌아온다(디코딩했다면 실패해 결과에서 빠졌을 것).
+    #[test]
+    fn protected_only_run_skips_decoding() {
+        use rawblow_core::quality::Verdict;
+        let mut app = cull_app(4);
+        for i in [0, 2] {
+            app.items[i].entry.protected = true;
+        }
+        let mut cfg = rawblow_core::config::AiCullConfig::default();
+        cfg.clear_all_checks();
+        cfg.protected_only = true;
+        cfg.scope_all = true;
+        app.cfg.ai_cull = cfg;
+        app.start_ai_cull();
+        let job = app.ai_cull.as_ref().expect("작업 시작");
+        let super::AiCullMsg::Done(out, extras) =
+            job.rx.recv_timeout(std::time::Duration::from_secs(10)).expect("10초 안에 끝나야 한다");
+        let mut got: Vec<_> = out.iter().map(|(r, v, a)| (*r, matches!(v, Verdict::Good), *a)).collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(got, vec![(0, true, None), (2, true, None)]);
+        assert_eq!(extras.len(), 2, "판정 근거용 부가정보도 남긴다");
     }
 
     #[test]

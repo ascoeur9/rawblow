@@ -66,8 +66,9 @@ pub struct QualityReport {
 }
 
 impl QualityReport {
-    /// 빈/손상 이미지에 대한 무의미 기본값(전부 0, 신뢰도 0).
-    fn empty() -> Self {
+    /// 빈/손상 이미지에 대한 무의미 기본값(전부 0, 신뢰도 0). 켠 검사가 하나도 없을 때
+    /// `analyze_selective`가 내는 값과 같아, 앱은 디코딩을 건너뛴 실행(#142)에 이 값을 쓴다.
+    pub fn empty() -> Self {
         QualityReport {
             exposure: ExposureReport {
                 mean: 0.0,
