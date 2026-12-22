@@ -257,3 +257,106 @@ fn hundred_megapixel_tiff16_opens() {
     let img = decode(&p, 1920);
     assert_eq!((img.width, img.height), (1920, 1440));
 }
+
+/// TIFF 구조 파일은 촬영 정보 IFD가 파일 어디에 있든(니콘은 앞, 포토샵·libtiff는 뒤) 그 자리만
+/// 읽는다. 4GB짜리 희소 파일이라 통째로 읽으면 바로 티가 난다.
+#[test]
+fn tiff_metadata_is_read_without_loading_the_file() {
+    let t = tempfile::tempdir().unwrap();
+    for be in [false, true] {
+        for ifd_at in [8u32, 3_900_000_000] {
+            let p = t.path().join(format!("{be}_{ifd_at}.tif"));
+            tiff_with_exif(&p, be, ifd_at);
+            let e = meta::read_exif(&p).expect("exif");
+            let label = format!("be={be} ifd_at={ifd_at}");
+            assert_eq!(e.camera.as_deref(), Some("TESTCAM MARK II"), "{label}");
+            assert_eq!(e.lens.as_deref(), Some("TEST 24-70mm F2.8"), "{label}");
+            assert_eq!(e.shutter.as_deref(), Some("1/250 s"), "{label}");
+            assert_eq!((e.orientation, e.color_space), (8, Some(65535)), "{label}");
+            assert_eq!(e.interop_index.as_deref(), Some("R03"), "{label}");
+            let gps = e.gps.expect("gps");
+            assert!((gps.lat - 37.5).abs() < 1e-6 && (gps.lon - 127.25).abs() < 1e-6, "{label}");
+            assert_eq!(meta::orientation(&p), 8, "{label}");
+            assert_eq!(meta::color_hint(&p), (Some(65535), Some("R03".into())), "{label}");
+        }
+    }
+}
+
+/// IFD0 → Exif(→ Interop) · GPS로 이어지는 TIFF. 큰 MakerNote와 파일 밖을 가리키는 항목도 넣는다.
+fn tiff_with_exif(path: &Path, be: bool, at: u32) {
+    use std::io::{Seek, SeekFrom, Write};
+    let u16b = |v: u16| if be { v.to_be_bytes() } else { v.to_le_bytes() };
+    let u32b = |v: u32| if be { v.to_be_bytes() } else { v.to_le_bytes() };
+    let rationals = |v: &[(u32, u32)]| v.iter().flat_map(|r| [u32b(r.0), u32b(r.1)]).flatten().collect::<Vec<u8>>();
+    // (태그, 형식, 개수, 값): 4바이트 이하는 값 칸에, 나머지는 IFD 뒤에 둔다.
+    let ifd = |start: u32, entries: &[(u16, u16, u32, Vec<u8>)]| {
+        let mut table = u16b(entries.len() as u16).to_vec();
+        let mut tail: Vec<u8> = Vec::new();
+        let tail_at = start + 2 + entries.len() as u32 * 12 + 4;
+        for (tag, ty, n, value) in entries {
+            table.extend(u16b(*tag));
+            table.extend(u16b(*ty));
+            table.extend(u32b(*n));
+            if value.len() <= 4 {
+                let mut v = value.clone();
+                v.resize(4, 0);
+                table.extend(v);
+            } else {
+                table.extend(u32b(tail_at + tail.len() as u32));
+                tail.extend(value);
+            }
+        }
+        table.extend([0; 4]);
+        table.extend(tail);
+        table
+    };
+    let long = |tag: u16, v: u32| (tag, 4u16, 1u32, u32b(v).to_vec());
+    let short = |tag: u16, v: u16| (tag, 3u16, 1u32, u16b(v).to_vec());
+    let ascii = |tag: u16, s: &str| (tag, 2u16, s.len() as u32 + 1, [s.as_bytes(), &[0]].concat());
+
+    let (exif_at, gps_at, interop_at) = (at + 1000, at + 2000, at + 3000);
+    let mut ifd0 = ifd(at, &[
+        ascii(0x0110, "TESTCAM MARK II"),
+        short(0x0112, 8),
+        ascii(0x0131, "gone"),
+        long(0x8769, exif_at),
+        long(0x8825, gps_at),
+    ]);
+    // Software 항목의 값 위치를 파일 밖으로 돌려 깨뜨린다(개수 40, 위치 4GB 직전).
+    let broken = 2 + 2 * 12;
+    ifd0[broken + 4..broken + 8].copy_from_slice(&u32b(40));
+    ifd0[broken + 8..broken + 12].copy_from_slice(&u32b(u32::MAX - 8));
+    let mut exif = ifd(exif_at, &[
+        (0x829A, 5, 1, rationals(&[(1, 250)])),
+        (0x927C, 7, 60_000_000, vec![0; 4]), // MakerNote: 60MB라고 적힌 큰 값
+        short(0xA001, 65535),
+        long(0xA005, interop_at),
+        ascii(0xA434, "TEST 24-70mm F2.8"),
+    ]);
+    exif[2 + 12 + 8..2 + 12 + 12].copy_from_slice(&u32b(100_000));
+    let gps = ifd(gps_at, &[
+        ascii(1, "N"),
+        (2, 5, 3, rationals(&[(37, 1), (30, 1), (0, 1)])),
+        ascii(3, "E"),
+        (4, 5, 3, rationals(&[(127, 1), (15, 1), (0, 1)])),
+    ]);
+    let interop = ifd(interop_at, &[ascii(1, "R03")]);
+
+    let mut f = std::fs::File::create(path).unwrap();
+    f.set_len(4_000_000_000).unwrap();
+    f.write_all(if be { b"MM\0*" } else { b"II*\0" }).unwrap();
+    f.write_all(&u32b(at)).unwrap();
+    for (at, block) in [(at, &ifd0), (exif_at, &exif), (gps_at, &gps), (interop_at, &interop)] {
+        f.seek(SeekFrom::Start(at as u64)).unwrap();
+        f.write_all(block).unwrap();
+    }
+}
+
+/// 한도(2GiB)를 넘는 크기를 적어 둔 파일은 메모리를 잡기 전에 거절한다.
+#[test]
+fn absurdly_large_tiff_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("huge.tif");
+    sparse_tiff16(&p, 26000, 26000);
+    assert!(decode_file(&p, DecodeOptions { full_raw: false, max_edge: Some(1920) }).is_err());
+}
