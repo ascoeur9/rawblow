@@ -43,6 +43,8 @@ mod culling;
 use culling::*;
 mod views;
 use transfer_ui::*;
+#[cfg(test)]
+mod regression_tests;
 
 const TOOLBAR_H: f32 = 40.0;
 const RAIL_W: f32 = 188.0;
