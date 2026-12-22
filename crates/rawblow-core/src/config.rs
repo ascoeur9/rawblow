@@ -348,9 +348,11 @@ impl AiCullConfig {
         }
     }
 
-    /// 켜진 검사가 하나도 없으면 채점 의미 없음.
+    /// 켜진 검사·필터가 하나도 없으면 채점 의미 없음. 「읽기 전용(프로텍트)만」(#138)도 센다 —
+    /// 그것 하나만 켜면 범위 안의 프로텍트 컷이 전부 「좋음」이 되는 실행이다(#142).
     pub fn any_enabled(&self) -> bool {
-        self.use_focus
+        self.protected_only
+            || self.use_focus
             || self.use_exposure
             || self.use_tilt
             || self.use_aesthetic
@@ -369,6 +371,31 @@ impl AiCullConfig {
             || self.use_face
             || self.use_eyes_open
             || self.use_object
+    }
+
+    /// 「모두 해제」(#142): `any_enabled`가 세는 검사·필터를 전부 끈다. 결과 지정·범위·임계값·
+    /// 모델 선택은 그대로 둔다. 카메라·렌즈 문구는 비어 있지 않으면 필터로 동작하므로 비운다.
+    pub fn clear_all_checks(&mut self) {
+        self.use_focus = false;
+        self.use_exposure = false;
+        self.use_tilt = false;
+        self.use_aesthetic = false;
+        self.filter_orientation = OrientationFilter::Any;
+        self.use_iso_max = false;
+        self.use_focal_range = false;
+        self.use_aperture_max = false;
+        self.use_shutter_min = false;
+        self.camera_contains.clear();
+        self.lens_contains.clear();
+        self.use_burst = false;
+        self.use_dedup = false;
+        self.use_genre = false;
+        self.use_sharp_ai = false;
+        self.use_custom_prompt = false;
+        self.use_face = false;
+        self.use_eyes_open = false;
+        self.use_object = false;
+        self.protected_only = false;
     }
 
     /// Tier1 메타 필터로 변환(UI config → 코어 필터).
@@ -953,6 +980,58 @@ mod tests {
         let saved = serde_json::to_string(&Config { wide_gamut: true, ..Config::default() }).unwrap();
         let back: Config = serde_json::from_str(&saved).unwrap();
         assert!(back.wide_gamut);
+    }
+
+    /// #142: 「읽기 전용(프로텍트)만」 하나만 켜도 시작할 수 있어야 한다.
+    #[test]
+    fn protected_only_alone_counts_as_enabled() {
+        let mut c = AiCullConfig::default();
+        c.clear_all_checks();
+        assert!(!c.any_enabled());
+        c.protected_only = true;
+        assert!(c.any_enabled(), "프로텍트만 켠 설정이 시작 불가로 막힘");
+    }
+
+    /// #142 「모두 해제」: 켤 수 있는 검사·필터를 전부 켠 뒤 해제하면 아무것도 남지 않는다.
+    /// 결과 지정·범위·임계값은 건드리지 않는다.
+    #[test]
+    fn clear_all_checks_turns_everything_off_and_keeps_settings() {
+        let mut c = AiCullConfig {
+            use_focus: true,
+            use_exposure: true,
+            use_tilt: true,
+            use_aesthetic: true,
+            filter_orientation: OrientationFilter::Portrait,
+            use_iso_max: true,
+            use_focal_range: true,
+            use_aperture_max: true,
+            use_shutter_min: true,
+            camera_contains: "NIKON".into(),
+            lens_contains: "50mm".into(),
+            use_burst: true,
+            use_dedup: true,
+            use_genre: true,
+            use_sharp_ai: true,
+            use_custom_prompt: true,
+            use_face: true,
+            use_eyes_open: true,
+            use_object: true,
+            protected_only: true,
+            target: AiCullTarget::Stars,
+            good_stars: 4,
+            scope_all: false,
+            focus_thresh: 0.7,
+            iso_max: 3200,
+            ..Default::default()
+        };
+        c.clear_all_checks();
+        assert!(!c.any_enabled(), "모두 해제 뒤에도 켜진 검사가 남음");
+        assert!(!c.protected_only);
+        assert_eq!(c.target, AiCullTarget::Stars);
+        assert_eq!(c.good_stars, 4);
+        assert!(!c.scope_all);
+        assert_eq!(c.focus_thresh, 0.7);
+        assert_eq!(c.iso_max, 3200);
     }
 
     #[test]

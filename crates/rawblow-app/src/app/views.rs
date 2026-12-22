@@ -4123,6 +4123,96 @@ mod tests {
         assert!(app.cfg.show_adjust, "초기화는 줄을 접지 않는다");
     }
 
+    fn ai_cull_dialog(app: &mut RawBlowApp, ctx: &egui::Context) {
+        app.ui_ai_cull_dialog(ctx);
+    }
+
+    /// AI 컬링 창 한 프레임의 글자. egui Area는 처음 뜨는 프레임에 크기만 재고 그리지 않으므로
+    /// 처음이면 한 프레임 먼저 돌린다.
+    fn ai_cull_texts(ctx: &egui::Context, app: &mut RawBlowApp, events: Vec<egui::Event>) -> Texts {
+        if ctx.memory(|m| m.area_rect(egui::Id::new("aicull_card")).is_none()) {
+            frame(ctx, app, vec![], ai_cull_dialog);
+        }
+        frame(ctx, app, events, ai_cull_dialog)
+    }
+
+    /// #142: 「읽기 전용(프로텍트)만」 하나만 켜도 「검사 항목을 하나 이상 켜세요」로 막히지 않는다
+    /// (시작 버튼과 같은 `any_enabled` 조건).
+    #[test]
+    fn ai_cull_protected_only_is_not_blocked_as_empty() {
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        app.cfg.ai_cull.clear_all_checks();
+        let texts = ai_cull_texts(&ctx, &mut app, vec![]);
+        assert!(joined(&texts).contains("검사 항목을 하나 이상 켜세요."), "아무것도 안 켜면 경고");
+        app.cfg.ai_cull.protected_only = true;
+        let texts = ai_cull_texts(&ctx, &mut app, vec![]);
+        assert!(!joined(&texts).contains("검사 항목을 하나 이상 켜세요."), "프로텍트만 켜도 시작 가능");
+    }
+
+    /// #142 「모두 해제」: 검사 캡션 줄 오른쪽에 있고, 누르면 검사 칩·고급 옵션(접혀 있어도)이 전부 꺼진다.
+    /// 결과 지정·범위는 그대로이고, 창은 닫히지 않는다.
+    #[test]
+    fn ai_cull_clear_all_turns_off_checks_and_advanced_options() {
+        use rawblow_core::config::AiCullTarget;
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        app.ai_cull_open = true;
+        let c = &mut app.cfg.ai_cull;
+        c.use_focus = true;
+        c.use_exposure = true;
+        c.use_burst = true;
+        c.camera_contains = "NIKON".into();
+        c.protected_only = true;
+        c.advanced_open = false;
+        c.target = AiCullTarget::Stars;
+        c.good_stars = 4;
+        c.scope_all = false;
+        let texts = ai_cull_texts(&ctx, &mut app, vec![]);
+        let clear = *find(&texts, "모두 해제")[0];
+        let caption = *find(&texts, "검사")[0];
+        assert!((clear.center().y - caption.center().y).abs() < 8.0, "검사 캡션과 같은 줄 {clear:?} {caption:?}");
+        assert!(clear.left() > caption.right() + 200.0, "줄 오른쪽 끝 {clear:?}");
+        ai_cull_texts(&ctx, &mut app, click_at(clear.center()));
+        let c = &app.cfg.ai_cull;
+        assert!(!c.any_enabled(), "모두 꺼져야 한다");
+        assert!(!c.protected_only && c.camera_contains.is_empty() && !c.use_burst, "접힌 고급 옵션도 꺼진다");
+        assert_eq!((c.target, c.good_stars, c.scope_all), (AiCullTarget::Stars, 4, false), "결과 지정·범위는 그대로");
+        assert!(app.ai_cull_open, "창은 그대로 열려 있다");
+        let texts = ai_cull_texts(&ctx, &mut app, vec![]);
+        assert!(joined(&texts).contains("검사 항목을 하나 이상 켜세요."));
+    }
+
+    /// #143: 결과 지정 「별점」은 슬라이더가 아니라 색 태그처럼 칩 줄. 좋음·탈락 줄마다
+    /// 「지정 안 함」(0) + ★1~★5, 누른 칩이 그 값이 된다.
+    #[test]
+    fn ai_cull_star_result_is_chosen_with_chips() {
+        use rawblow_core::config::AiCullTarget;
+        let ctx = ko_ctx();
+        let mut app = hud_app(3);
+        app.cfg.ai_cull.target = AiCullTarget::Stars;
+        app.cfg.ai_cull.good_stars = 5;
+        app.cfg.ai_cull.bad_stars = 1;
+        let texts = ai_cull_texts(&ctx, &mut app, vec![]);
+        let all = joined(&texts);
+        assert!(!all.contains("5★") && !all.contains("0★"), "슬라이더 값 글자가 없어야 한다");
+        let none = find(&texts, "지정 안 함");
+        assert_eq!(none.len(), 2, "좋음·탈락 줄마다 「지정 안 함」");
+        for n in 1..=5 {
+            assert_eq!(find(&texts, &format!("★{n}")).len(), 2, "★{n} 칩이 두 줄에");
+        }
+        // 좋음 줄 「지정 안 함」 → 0.
+        let good_none = *none[0];
+        ai_cull_texts(&ctx, &mut app, click_at(good_none.center()));
+        assert_eq!((app.cfg.ai_cull.good_stars, app.cfg.ai_cull.bad_stars), (0, 1));
+        // 탈락 줄(아래) ★3 → 3.
+        let texts = ai_cull_texts(&ctx, &mut app, vec![]);
+        let bad3 = **find(&texts, "★3").iter().max_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+        assert!(bad3.top() > good_none.top(), "탈락 줄은 좋음 줄 아래");
+        ai_cull_texts(&ctx, &mut app, click_at(bad3.center()));
+        assert_eq!((app.cfg.ai_cull.good_stars, app.cfg.ai_cull.bad_stars), (0, 3));
+    }
+
     #[test]
     fn kelvin_field_reads_and_writes_signed_kelvin() {
         assert_eq!(kelvin_text(100.0), "+100K");
