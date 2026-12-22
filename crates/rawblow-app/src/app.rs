@@ -193,7 +193,7 @@ pub struct RawBlowApp {
     sort_scan_gen: Option<u64>,
     sort_rx: Option<crossbeam_channel::Receiver<SortScanResult>>,
     /// 폴더 스캔 백그라운드(#116). generation이 안 맞으면 결과를 버린다.
-    scan_rx: Option<crossbeam_channel::Receiver<(u64, PathBuf, Vec<Item>)>>,
+    scan_rx: Option<crossbeam_channel::Receiver<FolderScan>>,
     scanning: bool,
 
     // 그리드 다중 선택(Ctrl/Shift+클릭) — 항목(real) 인덱스 집합 + 범위 선택 앵커(필터 인덱스).
@@ -261,6 +261,11 @@ pub struct RawBlowApp {
     color_fallback_logged: bool,
 
     sidecar_dirty: bool,
+    /// 폴더를 열 때 `session.json`이 있는데 못 읽었다(NAS 끊김·잠금). 다시 읽어 합치기 전에는
+    /// 저장하지 않는다 — 빈 목록으로 기존 분류를 덮어쓰지 않게.
+    sidecar_unread: bool,
+    /// `sidecar_unread`일 때 뒤에서 다시 읽는 중인 결과. 끊긴 네트워크 드라이브에서 화면이 멈추지 않게.
+    sidecar_retry_rx: Option<crossbeam_channel::Receiver<std::io::Result<Option<sidecar::Session>>>>,
     // 지금 items를 만든 스캔이 재귀였는지. 설정(cfg.recursive)은 재스캔 없이 바뀔 수 있어
     // 사이드카 저장 범위는 이 값으로 정한다(비재귀 목록이 하위 폴더 기록을 지우지 않게).
     scan_recursive: bool,
@@ -397,6 +402,13 @@ struct MapState {
     failed: bool,
 }
 
+/// 백그라운드 폴더 스캔 결과. `sidecar_error`는 분류 기록이 있는데 못 읽었을 때의 원인.
+struct FolderScan {
+    folder: PathBuf,
+    items: Vec<Item>,
+    sidecar_error: Option<String>,
+}
+
 fn initial_os_color() -> rawblow_core::color::OsColor {
     #[cfg(target_os = "macos")]
     {
@@ -517,6 +529,8 @@ impl RawBlowApp {
             monitor_name: String::new(),
             color_fallback_logged: false,
             sidecar_dirty: false,
+            sidecar_unread: false,
+            sidecar_retry_rx: None,
             scan_recursive: false,
             last_save: Instant::now(),
             save_error: None,
@@ -742,6 +756,8 @@ impl RawBlowApp {
             monitor_name: String::new(),
             color_fallback_logged: false,
             sidecar_dirty: false,
+            sidecar_unread: false,
+            sidecar_retry_rx: None,
             scan_recursive: false,
             last_save: Instant::now(),
             save_error: None,
@@ -822,9 +838,8 @@ impl RawBlowApp {
         // 원본이 사라지므로 여기서 버틸 수 없다 — 대신 아래에서 유실 가능성을 Error 토스트로 알린다.
         let mut flush_failed: Option<String> = None;
         if self.sidecar_dirty {
-            if let Some(cur) = &self.folder {
-                let entries: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
-                if sidecar::save_scoped(cur, &entries, self.scan_recursive).is_err() {
+            if let Some(cur) = self.folder.clone() {
+                if self.write_sidecar().is_err() {
                     // 안내용 옛 폴더명(마지막 경로 요소, lossy). 루트 등 file_name이 없으면 전체 경로.
                     flush_failed = Some(
                         cur.file_name()
@@ -835,6 +850,8 @@ impl RawBlowApp {
             }
             self.sidecar_dirty = false;
         }
+        self.sidecar_unread = false;
+        self.sidecar_retry_rx = None;
         // 컬링 캐시는 절대 경로+mtime+설정 서명으로 키잉되므로 폴더가 바뀌어도 안전(다른 파일은
         // 절대 적중 안 함). 비우지 않고 유지 → 이전에 컬링한 폴더로 돌아와 재컬링해도 즉시(세션·재시작 무관).
         self.generation += 1;
@@ -879,7 +896,6 @@ impl RawBlowApp {
         self.index = 0;
         self.folder = Some(folder.clone());
         self.scanning = true;
-        let gen = self.generation;
         let recursive = self.cfg.recursive;
         self.scan_recursive = recursive;
         let sort = self.sort;
@@ -900,7 +916,11 @@ impl RawBlowApp {
                     cull_note: None,
                 })
                 .collect();
-            if let Some(session) = sidecar::load(&folder) {
+            let (session, sidecar_error) = match sidecar::try_load(&folder) {
+                Ok(session) => (session, None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            if let Some(session) = session {
                 let mut tmp: Vec<Entry> = items.iter().map(|i| i.entry.clone()).collect();
                 sidecar::apply(&session, &mut tmp, &folder);
                 for (it, e) in items.iter_mut().zip(tmp) {
@@ -909,7 +929,7 @@ impl RawBlowApp {
                     it.entry.tag = e.tag;
                 }
             }
-            let _ = tx.send((gen, folder, items));
+            let _ = tx.send(FolderScan { folder, items, sidecar_error });
         });
         self.toast_info(tr(self.lang, "폴더 스캔 중…").into());
         // 플러시 실패 안내는 위 로드 토스트 **뒤에** 설정한다(#62): 토스트 슬롯이 하나뿐이라
@@ -933,15 +953,22 @@ impl RawBlowApp {
             None => return,
         };
         match rx.try_recv() {
-            Ok((gen, folder, items)) => {
+            Ok(scan) => {
                 self.scan_rx = None;
-                if gen != self.generation {
+                // 폴더를 다시 열면 채널째 바뀌므로 여기 오는 것은 지금 폴더의 결과다. 세대로 거르면
+                // 스캔 중에 표시 색이 바뀌었을 때(모니터 이동·광색역 토글) 결과를 버리고 멈춘다.
+                if self.folder.as_deref() != Some(scan.folder.as_path()) {
                     return;
                 }
-                self.items = items;
-                self.index = self.resume_index(&folder);
+                self.items = scan.items;
+                self.index = self.resume_index(&scan.folder);
                 self.scanning = false;
                 self.toast_info(trf(self.lang, "{} 항목 로드", &[&self.items.len().to_string()]));
+                if let Some(err) = scan.sidecar_error {
+                    self.sidecar_unread = true;
+                    self.last_save = Instant::now();
+                    self.toast_error(trf(self.lang, "셀렉 읽기 실패: {} — 기존 셀렉을 덮어쓰지 않도록 다시 읽힐 때까지 저장을 미룹니다", &[&err]));
+                }
                 ctx.request_repaint();
             }
             Err(crossbeam_channel::TryRecvError::Empty) => {
@@ -1635,36 +1662,122 @@ impl RawBlowApp {
         }
     }
 
-    fn save_sidecar_if_due(&mut self) {
-        if self.sidecar_dirty && self.last_save.elapsed() > sidecar_retry_interval(self.save_fail_count) {
-            if let Some(folder) = &self.folder {
-                let entries: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
-                match sidecar::save_scoped(folder, &entries, self.scan_recursive) {
-                    Ok(()) => {
-                        self.sidecar_dirty = false;
-                        self.last_save = Instant::now();
-                        self.save_error = None;
-                        self.save_fail_count = 0;
+    /// 지금 폴더에 분류를 저장한다. 폴더를 열 때 기존 기록을 못 읽었으면 먼저 다시 읽어 합치고,
+    /// 아직도 못 읽으면 저장하지 않고 그 오류를 돌려준다.
+    fn write_sidecar(&mut self) -> std::io::Result<()> {
+        let Some(folder) = self.folder.clone() else { return Ok(()) };
+        if self.sidecar_unread {
+            let session = sidecar::try_load(&folder)?;
+            self.merge_late_session(session, &folder);
+        }
+        let entries: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
+        sidecar::save_scoped(&folder, &entries, self.scan_recursive)
+    }
+
+    /// 늦게 읽힌 분류 기록으로, 그사이 사용자가 매기지 않은 칸만 채운다.
+    fn merge_late_session(&mut self, session: Option<sidecar::Session>, folder: &Path) {
+        if let Some(session) = session {
+            let mut merged: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
+            sidecar::apply_missing(&session, &mut merged, folder);
+            let keep = self.filter_keep();
+            for (it, e) in self.items.iter_mut().zip(merged) {
+                it.entry.label = e.label;
+                it.entry.stars = e.stars;
+                it.entry.tag = e.tag;
+            }
+            if self.any_filter_active() {
+                self.relocate_after_filter(keep);
+            }
+            // 되돌리기 이력은 기록을 못 읽은 상태(전부 미선택)를 담고 있어, 되돌리면 방금 살린 분류가 지워진다.
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+        }
+        self.sidecar_unread = false;
+        self.sidecar_retry_rx = None;
+    }
+
+    /// 못 읽었던 분류 기록을 일정 간격으로 다시 읽어 본다. 저장할 것이 있으면 저장 쪽이 대신한다.
+    fn retry_unread_sidecar(&mut self, ctx: &egui::Context) {
+        const EVERY: Duration = Duration::from_secs(5);
+        if !self.sidecar_unread {
+            return;
+        }
+        let Some(folder) = self.folder.clone() else { return };
+        if let Some(rx) = &self.sidecar_retry_rx {
+            match rx.try_recv() {
+                Ok(Ok(session)) => {
+                    self.merge_late_session(session, &folder);
+                    self.toast_info(tr(self.lang, "기존 셀렉을 다시 불러왔습니다").into());
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Ok(Err(_)) | Err(crossbeam_channel::TryRecvError::Disconnected) => self.sidecar_retry_rx = None,
+            }
+        } else if !self.sidecar_dirty && self.last_save.elapsed() >= EVERY {
+            self.last_save = Instant::now();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            self.sidecar_retry_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(sidecar::try_load(&folder));
+            });
+        }
+        let wait = if self.sidecar_retry_rx.is_some() { Duration::from_millis(200) } else { EVERY };
+        ctx.request_repaint_after(wait);
+    }
+
+    /// 이동으로 자리를 옮긴 파일을 목록에 반영한다. 지금 폴더 안으로 옮긴 것만 — 라벨·별점·태그가
+    /// 새 자리로 저장돼 다시 열어도 남는다. 밖으로 나간 파일은 이 폴더의 기록이 아니다.
+    fn follow_moved(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let Some(folder) = &self.folder else { return };
+        let inside: std::collections::HashMap<PathBuf, PathBuf> =
+            moved.iter().filter(|(_, dst)| dst.starts_with(folder)).cloned().collect();
+        if inside.is_empty() {
+            return;
+        }
+        for it in &mut self.items {
+            if it.entry.relocate(&inside) {
+                self.sidecar_dirty = true;
+            }
+        }
+    }
+
+    fn save_sidecar_if_due(&mut self, ctx: &egui::Context) {
+        if !self.sidecar_dirty {
+            return;
+        }
+        let wait = sidecar_retry_interval(self.save_fail_count).saturating_sub(self.last_save.elapsed());
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait); // 입력이 없어도 제때 저장되게.
+            return;
+        }
+        if self.folder.is_some() {
+            match self.write_sidecar() {
+                Ok(()) => {
+                    self.sidecar_dirty = false;
+                    self.last_save = Instant::now();
+                    self.save_error = None;
+                    self.save_fail_count = 0;
+                }
+                Err(e) => {
+                    // dirty를 **유지**해 위 간격으로 계속 재시도한다(#62). 예전엔 결과를
+                    // 버리고 dirty를 내려, 상태바가 "saved"인 채 읽기 전용 폴더·용량 부족에서
+                    // 세션 전체가 무음 유실됐다. last_save 갱신은 재시도 스로틀용(매 프레임
+                    // 실패 I/O 반복 방지 — 다음 시도는 sidecar_retry_interval 뒤).
+                    let msg = e.to_string();
+                    self.save_fail_count += 1;
+                    self.last_save = Instant::now();
+                    ctx.request_repaint_after(sidecar_retry_interval(self.save_fail_count));
+                    // 토스트는 첫 실패에만: Error 토스트는 수동 닫기라 재시도마다 다시 띄우면
+                    // 닫아도 계속 되살아난다. 이후엔 상태바 '저장 실패'(hover=원인)가 담당.
+                    if self.save_fail_count == 1 {
+                        self.toast_error(trf(
+                            self.lang,
+                            "셀렉 저장 실패: {} — 폴더 쓰기 권한·용량을 확인하세요",
+                            &[&msg],
+                        ));
                     }
-                    Err(e) => {
-                        // dirty를 **유지**해 위 간격으로 계속 재시도한다(#62). 예전엔 결과를
-                        // 버리고 dirty를 내려, 상태바가 "saved"인 채 읽기 전용 폴더·용량 부족에서
-                        // 세션 전체가 무음 유실됐다. last_save 갱신은 재시도 스로틀용(매 프레임
-                        // 실패 I/O 반복 방지 — 다음 시도는 sidecar_retry_interval 뒤).
-                        let msg = e.to_string();
-                        self.save_fail_count += 1;
-                        self.last_save = Instant::now();
-                        // 토스트는 첫 실패에만: Error 토스트는 수동 닫기라 재시도마다 다시 띄우면
-                        // 닫아도 계속 되살아난다. 이후엔 상태바 '저장 실패'(hover=원인)가 담당.
-                        if self.save_fail_count == 1 {
-                            self.toast_error(trf(
-                                self.lang,
-                                "셀렉 저장 실패: {} — 폴더 쓰기 권한·용량을 확인하세요",
-                                &[&msg],
-                            ));
-                        }
-                        self.save_error = Some(msg);
-                    }
+                    self.save_error = Some(msg);
                 }
             }
         }
@@ -1797,7 +1910,8 @@ impl eframe::App for RawBlowApp {
         self.request_meta(ctx);
         self.request_preload();
         self.request_prefetch_window(); // 현재 위치 주변만 디스크 캐시 워밍(폴더 전체 플러드 금지).
-        self.save_sidecar_if_due();
+        self.save_sidecar_if_due(ctx);
+        self.retry_unread_sidecar(ctx);
         self.trim_cache_if_due(); // 세션 중 주기적 캐시 상한 정리(드물게 — 전경 I/O 비경합).
 
         // 프리뷰(현재 주변)는 즉시 리페인트로 빠르게 채운다.
@@ -1893,12 +2007,9 @@ impl eframe::App for RawBlowApp {
     /// 이 앱은 default-features=false + wgpu 빌드(glow 미포함)라 인자 없는 형태다.
     fn on_exit(&mut self) {
         if self.sidecar_dirty {
-            if let Some(folder) = &self.folder {
-                let entries: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
-                // 결과는 버린다 — 창이 이미 닫히는 중이라 실패해도 알릴 UI가 없다(재시도 불가,
-                // 다음 실행이 직전 정상 사이드카를 복원하는 것이 최선의 폴백).
-                let _ = sidecar::save_scoped(folder, &entries, self.scan_recursive);
-            }
+            // 결과는 버린다 — 창이 이미 닫히는 중이라 실패해도 알릴 UI가 없다(재시도 불가,
+            // 다음 실행이 직전 정상 사이드카를 복원하는 것이 최선의 폴백).
+            let _ = self.write_sidecar();
         }
         // 다음 실행에서 이어볼 수 있게 지금 보던 사진을 기록(#86). 바로 아래 저장에 실려 나간다.
         self.remember_folder_position();

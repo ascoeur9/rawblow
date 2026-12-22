@@ -2178,3 +2178,40 @@ fn transfer_split_rerun_into_source_root_leaves_files_in_place() {
         assert_eq!(dir_contents(&root.join("hold")), [("IMG_0002.JPG".to_string(), "jpg2".to_string())], "{action:?}");
     }
 }
+
+// ── 사이드카를 못 읽는 순간 ────────────────────────────────────────
+
+/// `session.json`이 있는데 읽지 못한 것(NAS 끊김·잠금)은 '없음'과 구분하고, 그 상태로는 저장하지 않는다.
+/// 나중에 읽히면 그사이 새로 매긴 분류는 두고 나머지를 저장본에서 채운다.
+#[test]
+fn unreadable_sidecar_is_reported_and_never_overwritten() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    assert!(matches!(sidecar::try_load(r), Ok(None)), "파일이 없으면 오류가 아니다");
+    for i in 1..=5 {
+        std::fs::write(r.join(format!("DSC_000{i}.JPG")), b"x").unwrap();
+    }
+    let mut e = scan::scan_folder(r, false, rawblow_core::SortOrder::Name);
+    for x in &mut e {
+        x.label = Label::Pick;
+        x.stars = 3;
+    }
+    sidecar::save_scoped(r, &e, false).unwrap();
+
+    // 같은 이름의 폴더로 바꿔 '있는데 못 읽는' 상태를 만든다(어느 OS·계정에서도 같다).
+    let main = sidecar::sidecar_path(r);
+    let aside = main.with_extension("aside");
+    std::fs::rename(&main, &aside).unwrap();
+    std::fs::create_dir(&main).unwrap();
+    assert!(sidecar::try_load(r).is_err());
+    let mut e = scan::scan_folder(r, false, rawblow_core::SortOrder::Name);
+    e[0].label = Label::Reject;
+    assert!(sidecar::save_scoped(r, &e, false).is_err(), "못 읽는 기록을 덮어쓰지 않는다");
+
+    std::fs::remove_dir(&main).unwrap();
+    std::fs::rename(&aside, &main).unwrap();
+    let saved = sidecar::try_load(r).unwrap().unwrap();
+    sidecar::apply_missing(&saved, &mut e, r);
+    assert_eq!((e[0].label, e[0].stars), (Label::Reject, 3), "새로 매긴 라벨은 두고 별점만 채운다");
+    assert!(e[1..].iter().all(|x| x.label == Label::Pick && x.stars == 3));
+}
