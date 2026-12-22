@@ -227,7 +227,7 @@ impl RawBlowApp {
             TbAction::Single => self.view = ViewMode::Single,
             TbAction::Grid => self.view = ViewMode::Grid,
             TbAction::Fit => {
-                self.fit = true;
+                self.fit_to_window();
                 self.pan = Vec2::ZERO;
             }
             TbAction::OneToOne => {
@@ -1460,7 +1460,7 @@ impl RawBlowApp {
                 self.pan = Vec2::ZERO;
                 ui.ctx().request_repaint();
             } else {
-                self.fit = true;
+                self.fit_to_window();
             }
             self.zoom_restore = false;
         }
@@ -1677,28 +1677,34 @@ impl RawBlowApp {
         let avail = ui.available_width();
         let cell_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
         let cell_h = (cell_w * 0.7).clamp(80.0, 160.0);
-        let row_h = cell_h + gap;
+        // show_rows는 줄 높이에 바깥 ui의 줄 간격을 더해 위치를 잡는다. 간격을 먼저 맞춰 두지 않으면
+        // 아래로 갈수록 실제 줄과 어긋난다.
+        ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
+        let stride = cell_h + gap;
         let rows = f.len().div_ceil(cols);
         let avail_h = ui.available_height();
-        // 키보드 내비로 예약된 스크롤: 대상 행이 화면 밖일 때만 가장자리 정렬로 따라간다
+        // 예약된 스크롤: 대상 줄이 온전히 보이지 않을 때만 가장자리 정렬로 따라간다
         // (화면 안 작은 이동에서는 튀지 않게).
         let mut area = egui::ScrollArea::vertical();
         if let Some(target_row) = self.grid_scroll_to.take() {
-            let vis = self.grid_visible_rows.clone();
-            if vis.is_empty() || target_row < vis.start || target_row >= vis.end {
-                let off = if target_row < vis.start {
-                    target_row as f32 * row_h // 위로: 상단 정렬
-                } else {
-                    ((target_row + 1) as f32 * row_h - avail_h).max(0.0) // 아래로: 하단 정렬
-                };
-                let max_off = (rows as f32 * row_h - avail_h).max(0.0);
+            let top = target_row as f32 * stride;
+            let bottom = top + cell_h;
+            let off = if top < self.grid_offset {
+                Some(top) // 위로: 상단 정렬
+            } else if bottom > self.grid_offset + avail_h {
+                Some((bottom - avail_h).min(top)) // 아래로: 하단 정렬
+            } else {
+                None
+            };
+            if let Some(off) = off {
+                let max_off = (rows as f32 * stride - gap - avail_h).max(0.0);
                 area = area.vertical_scroll_offset(off.clamp(0.0, max_off));
             }
         }
         // 가상화: 보이는 행만 생성·디코딩(수천 장에서도 매 프레임 비용이 일정).
-        area.show_rows(ui, row_h, rows, |ui, row_range| {
+        self.grid_shown = true;
+        let out = area.show_rows(ui, cell_h, rows, |ui, row_range| {
             self.grid_visible_rows = row_range.clone();
-            ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
             // 가시 범위 위아래 여유분(±2행)까지 미리 우선 요청 → 스크롤 가장자리·부분행 회색 방지.
             let pf_start = row_range.start.saturating_sub(2);
             let pf_end = (row_range.end + 2).min(rows);
@@ -1775,6 +1781,7 @@ impl RawBlowApp {
                 });
             }
         });
+        self.grid_offset = out.state.offset.y;
     }
 
     /// GPS 미니 지도 패널(#38). 우상단 코너, 현재 항목에 GPS가 있을 때만. 합성은
@@ -2610,6 +2617,12 @@ mod tests {
 
     fn key(key: egui::Key) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// 키를 눌렀다 뗀다. 떼지 않고 다시 누르면 egui가 「누르고 있는 반복 입력」으로 본다.
+    fn tap(k: egui::Key) -> Vec<egui::Event> {
+        let up = egui::Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+        vec![key(k), up]
     }
 
     /// 단일 보기 앱. 항목 n개, 설정·지도 끔.
@@ -3540,7 +3553,9 @@ mod tests {
         frame(&ctx, &mut app, click_at(field), keys_then_screen);
         assert!(ctx.wants_keyboard_input());
         for (digit, text) in [(Key::Num1, "1"), (Key::Period, "."), (Key::Num2, "2"), (Key::Num5, "5")] {
-            frame(&ctx, &mut app, vec![key(digit), egui::Event::Text(text.into())], keys_then_screen);
+            let mut typed = tap(digit);
+            typed.insert(1, egui::Event::Text(text.into()));
+            frame(&ctx, &mut app, typed, keys_then_screen);
         }
         frame(&ctx, &mut app, vec![key(Key::Enter)], keys_then_screen);
         assert_eq!(app.cfg.adjust.exposure, 1.25);
@@ -3637,7 +3652,7 @@ mod tests {
         let ctx = ko_ctx();
         let mut app = hud_app(3);
         assert_eq!(app.cfg.guides, GuidePreset::Off);
-        frame(&ctx, &mut app, vec![key(egui::Key::CloseBracket)], |app, ctx| app.handle_keys(ctx));
+        frame(&ctx, &mut app, tap(egui::Key::CloseBracket), |app, ctx| app.handle_keys(ctx));
         assert_eq!(app.cfg.guides, GuidePreset::Thirds, "기본 맵의 ]는 구도선");
 
         assert_eq!(
@@ -3645,11 +3660,11 @@ mod tests {
             Ok(Some(ShortcutAction::Guides))
         );
         let hist = app.show_hist;
-        frame(&ctx, &mut app, vec![key(egui::Key::CloseBracket)], |app, ctx| app.handle_keys(ctx));
+        frame(&ctx, &mut app, tap(egui::Key::CloseBracket), |app, ctx| app.handle_keys(ctx));
         assert_eq!(app.show_hist, !hist, "]는 히스토그램만");
         assert_eq!(app.cfg.guides, GuidePreset::Thirds, "보조선은 그대로");
 
-        frame(&ctx, &mut app, vec![key(egui::Key::H)], |app, ctx| app.handle_keys(ctx));
+        frame(&ctx, &mut app, tap(egui::Key::H), |app, ctx| app.handle_keys(ctx));
         assert_ne!(app.cfg.guides, GuidePreset::Thirds, "구도선은 히스토그램이 쓰던 H로 옮겨 갔다");
         assert_eq!(app.show_hist, !hist, "H는 이제 히스토그램이 아니다");
     }
@@ -3660,19 +3675,19 @@ mod tests {
         use rawblow_core::shortcut::{Chord, ShortcutAction};
         let ctx = ko_ctx();
         let mut app = hud_app(3);
-        frame(&ctx, &mut app, vec![key(egui::Key::B)], |app, ctx| app.handle_keys(ctx));
+        frame(&ctx, &mut app, tap(egui::Key::B), |app, ctx| app.handle_keys(ctx));
         assert!(!app.bulk_open, "단일 보기에서는 열지 않는다");
         app.view = ViewMode::Grid;
-        frame(&ctx, &mut app, vec![key(egui::Key::B)], |app, ctx| app.handle_keys(ctx));
+        frame(&ctx, &mut app, tap(egui::Key::B), |app, ctx| app.handle_keys(ctx));
         assert!(app.bulk_open);
         app.bulk_open = false;
 
         assert_eq!(app.cfg.shortcuts.bind(ShortcutAction::Exif, Chord::plain("B")), Ok(Some(ShortcutAction::Bulk)));
         let exif = app.show_exif;
-        frame(&ctx, &mut app, vec![key(egui::Key::B)], |app, ctx| app.handle_keys(ctx));
+        frame(&ctx, &mut app, tap(egui::Key::B), |app, ctx| app.handle_keys(ctx));
         assert!(!app.bulk_open, "B는 이제 EXIF만");
         assert_eq!(app.show_exif, !exif);
-        frame(&ctx, &mut app, vec![key(egui::Key::I)], |app, ctx| app.handle_keys(ctx));
+        frame(&ctx, &mut app, tap(egui::Key::I), |app, ctx| app.handle_keys(ctx));
         assert!(app.bulk_open, "일괄 분류는 EXIF가 쓰던 I를 받았다");
     }
 

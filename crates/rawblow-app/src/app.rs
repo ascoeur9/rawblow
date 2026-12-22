@@ -203,6 +203,10 @@ pub struct RawBlowApp {
     grid_scroll_to: Option<usize>,
     // 마지막 프레임에 그리드에 보였던 행 범위(스크롤 필요 여부 판단용).
     grid_visible_rows: std::ops::Range<usize>,
+    /// 그리드 스크롤 위치(px). 예약된 줄이 지금 온전히 보이는지 판정할 때 쓴다.
+    grid_offset: f32,
+    /// 직전 프레임에 그리드를 그렸는지. 아니었다면 보던 사진 줄로 스크롤한다.
+    grid_shown: bool,
 
     // 컬링 되돌리기(#78): 라벨·별점·태그 변경 이력. Ctrl/⌘Z로 직전 편집을 취소, ⇧를 더해 재실행.
     // 폴더 전환 시 비우고, 재정렬(#56)은 같은 사진의 새 인덱스로 옮긴다. 새 편집이 생기면 redo_stack은 무효화.
@@ -512,6 +516,8 @@ impl RawBlowApp {
             sel_anchor: None,
             grid_scroll_to: None,
             grid_visible_rows: 0..0,
+            grid_offset: 0.0,
+            grid_shown: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             folder: None,
@@ -778,6 +784,8 @@ impl RawBlowApp {
             sel_anchor: None,
             grid_scroll_to: None,
             grid_visible_rows: 0..0,
+            grid_offset: 0.0,
+            grid_shown: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             folder: None,
@@ -944,7 +952,7 @@ impl RawBlowApp {
         self.zoom_for = None;
         self.keep_zoom = None;
         self.zoom_restore = false;
-        self.fit = true;
+        self.fit_to_window();
         self.pan = Vec2::ZERO;
         self.full_raw = false;
         // 저장 실패 상태는 폴더 단위(#62) — 새 폴더는 깨끗한 상태·기본 재시도 간격으로 시작.
@@ -1217,6 +1225,7 @@ impl RawBlowApp {
         self.index = cur_path
             .and_then(|p| f.iter().position(|&r| self.items[r].entry.display == p))
             .unwrap_or(0);
+        self.scroll_grid_to_current();
     }
 
     /// 지금 보고 있는 사진을 폴더별 재개 위치로 기록한다(#86).
@@ -1298,6 +1307,36 @@ impl RawBlowApp {
         self.one_to_one_pending = true;
     }
 
+    /// 창맞춤으로 돌아간다. 원본 크기를 기다리던 1:1 요청도 거둔다 — 남겨 두면 나중에 원본 크기가
+    /// 도착했을 때 화면이 혼자 확대된다.
+    fn fit_to_window(&mut self) {
+        self.fit = true;
+        self.one_to_one_pending = false;
+    }
+
+    /// 화면에 그리드가 보이는지. 그리드에서 전체화면을 켜면 `view`는 그리드 그대로지만
+    /// 화면에는 한 장만 보이므로, 키·휠·분류는 단일 보기처럼 동작해야 한다.
+    fn grid_active(&self) -> bool {
+        self.view == ViewMode::Grid && !self.fullscreen
+    }
+
+    /// 다음 그리드 프레임에 지금 사진이 있는 줄이 보이게 한다.
+    fn scroll_grid_to_current(&mut self) {
+        if self.view == ViewMode::Grid {
+            self.grid_scroll_to = Some(self.index / self.grid_cols.clamp(4, 12));
+        }
+    }
+
+    /// 키보드·점프로 다른 사진에 간 뒤: 그리드면 그 사진 하나만 고른 상태로 바꾸고 보이게 스크롤한다.
+    /// 옛 선택을 남기면 다음 분류가 화면 밖 사진에 적용된다.
+    fn settle_grid_cursor(&mut self) {
+        if self.grid_active() {
+            self.selected.clear();
+            self.sel_anchor = Some(self.index);
+            self.scroll_grid_to_current();
+        }
+    }
+
     /// 현재 필터를 통과하는 항목 인덱스(원본 items 기준).
     fn filtered(&self) -> Vec<usize> {
         self.items
@@ -1367,10 +1406,7 @@ impl RawBlowApp {
         self.sel_anchor = anchor.and_then(|r| f.iter().position(|&x| x == r));
         let vis: std::collections::HashSet<usize> = f.into_iter().collect();
         self.selected.retain(|r| vis.contains(r));
-        if self.view == ViewMode::Grid {
-            let cols = self.grid_cols.clamp(4, 12);
-            self.grid_scroll_to = Some(self.index / cols);
-        }
+        self.scroll_grid_to_current();
     }
 
     /// 지금 필터에 안 보이는 선택을 지운다(#102). 인덱스는 건드리지 않는다.
@@ -1385,7 +1421,7 @@ impl RawBlowApp {
     /// 그리드 다중 선택 중 **지금 필터에 보이는** 항목(#102). 일괄 분류로 필터에서 빠진 항목이
     /// 선택에 남아 있어도, 다음 일괄 분류가 안 보이는 사진을 건드리지 않게 한다.
     fn visible_selected(&self) -> Vec<usize> {
-        if self.view != ViewMode::Grid || self.selected.is_empty() {
+        if !self.grid_active() || self.selected.is_empty() {
             return Vec::new();
         }
         visible_subset(&self.selected, &self.filtered())
@@ -1683,7 +1719,7 @@ impl RawBlowApp {
 
     /// 그리드에서 ↑/↓ 한 번에 이동할 칸 수(= 열 수). 단일뷰는 1.
     fn row_step(&self) -> i64 {
-        if self.view == ViewMode::Grid {
+        if self.grid_active() {
             self.grid_cols.clamp(4, 12) as i64
         } else {
             1
@@ -1694,12 +1730,7 @@ impl RawBlowApp {
     /// 보이도록 스크롤을 예약한다.
     fn nav(&mut self, delta: i64) {
         self.advance(delta);
-        if self.view == ViewMode::Grid {
-            self.selected.clear();
-            self.sel_anchor = Some(self.index);
-            let cols = self.grid_cols.clamp(4, 12);
-            self.grid_scroll_to = Some(self.index / cols);
-        }
+        self.settle_grid_cursor();
     }
 
     /// 썸네일 캐시 자동 상한 정리를 백그라운드 스레드로 예약한다(#22). UI를 멈추지 않으며,
@@ -2088,6 +2119,11 @@ impl RawBlowApp {
     /// 모달 뒤에) 단일 보기로 돌아오면 메뉴가 다시 뜬다.
     fn ui_screen(&mut self, ctx: &egui::Context) {
         self.look_button_drawn = false;
+        let grid_was_shown = std::mem::take(&mut self.grid_shown);
+        // 단일 보기·전체화면·설정에서 그리드로 왔거나 폴더를 막 읽었으면 보던 사진 줄부터 보인다.
+        if !grid_was_shown && self.grid_active() {
+            self.scroll_grid_to_current();
+        }
         if self.folder.is_none() {
             self.ui_open(ctx);
         } else if self.licenses.is_some() {
@@ -2234,10 +2270,11 @@ impl RawBlowApp {
 
         // 키로 실행되는 동작은 고정 키(아래 화살표·Esc와 루프 밖 Enter·?·F1) 아니면 저장된 맵 하나다(#123).
         // 맵은 한 키에 동작 하나라 겹쳐 실행되거나 둘 다 막히는 키가 없다.
+        let mut space_used = false;
         ctx.input(|i| {
             use egui::Key;
             for ev in &i.events {
-                let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else {
+                let egui::Event::Key { key, pressed: true, modifiers, repeat, .. } = ev else {
                     continue;
                 };
                 if has_unsupported_macos_ctrl(*modifiers) {
@@ -2254,12 +2291,25 @@ impl RawBlowApp {
                     _ if shortcut_key_locked(*key, *modifiers) => {}
                     _ => {
                         if let Resolve::One(action) = self.cfg.shortcuts.resolve(&chord_from_key(*key, *modifiers)) {
-                            self.apply_shortcut(action);
+                            space_used |= *key == Key::Space;
+                            // 키를 누르고 있어 반복되는 입력은 되돌리기·다시 실행만 받는다. 분류·토글까지
+                            // 받으면 조금 길게 누른 것이 여러 장을 분류하거나 켰다 끄기를 되풀이한다.
+                            if !*repeat || matches!(action, ShortcutAction::Undo | ShortcutAction::Redo) {
+                                self.apply_shortcut(action);
+                            }
                         }
                     }
                 }
             }
         });
+
+        // egui는 Tab으로 포커스가 간 버튼을 Space로도 누른다. 단축키로 쓴 Space는 지워서
+        // 한 번 눌러 창맞춤 전환과 「폴더 열기」가 함께 일어나지 않게 한다.
+        if space_used {
+            ctx.input_mut(|i| {
+                i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, .. }))
+            });
+        }
 
         // 모달을 여는 키(전송 Enter, 단축키 오버레이 ?·F1·⇧/)는 여기서 소비한다(#63/#66 회귀 수정).
         // 소비하지 않으면 handle_keys가 모달을 연 바로 그 프레임에, 새로 열린 전송 다이얼로그·
@@ -2283,7 +2333,7 @@ impl RawBlowApp {
 
         // 마우스 휠 이동(단일 뷰): 창맞춤 상태에서 Ctrl 없이 휠 → 사진 넘김.
         // (확대 상태이거나 Ctrl 휠은 photo_view에서 줌으로 처리.)
-        if self.view == ViewMode::Single && self.fit && !modifiers.ctrl && !modifiers.command && !look_menu_open {
+        if !self.grid_active() && self.fit && !modifiers.ctrl && !modifiers.command && !look_menu_open {
             if scroll < -1.0 {
                 self.advance(1);
             } else if scroll > 1.0 {
@@ -2325,7 +2375,7 @@ impl RawBlowApp {
                     // #49: AF 포인트 표시 중이면 측거점 기준으로 확대(photo_view가 pan 보정).
                     self.af_zoom_pending = self.show_af;
                 } else {
-                    self.fit = true;
+                    self.fit_to_window();
                     self.pan = Vec2::ZERO;
                     self.af_zoom_pending = false;
                 }
@@ -2342,7 +2392,7 @@ impl RawBlowApp {
             ShortcutAction::Jump => self.jump_open = true,
             // 그리드 보기에서만 연다(툴바 「일괄」 버튼도 그리드에만 있다).
             ShortcutAction::Bulk => {
-                if self.view == ViewMode::Grid {
+                if self.grid_active() {
                     self.bulk_open = true;
                     self.bulk_searched = false;
                     self.bulk_hits.clear();

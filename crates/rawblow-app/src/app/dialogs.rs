@@ -73,6 +73,7 @@ impl RawBlowApp {
                     Ok(n) if n >= 1 && n <= total => {
                         self.index = n - 1;
                         self.keep_view_mode_on_move(); // 화살표 이동과 같은 규칙(#85/#87)
+                        self.settle_grid_cursor();
                         close = true;
                     }
                     _ => {
@@ -89,6 +90,7 @@ impl RawBlowApp {
                 if let Some(&local) = hits.first() {
                     self.index = local;
                     self.keep_view_mode_on_move();
+                    self.settle_grid_cursor();
                     self.toast_info(trf(lang, "{} 건 매칭 — 첫 항목으로", &[&hits.len().to_string()]));
                     close = true;
                 } else {
