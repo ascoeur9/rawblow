@@ -561,9 +561,9 @@ mod ai {
     use std::sync::Mutex;
 
     const SIDE: usize = 224;
-    // CLIP 정규화 = ImageNet 통계(CLIP-IQA 논문·open_clip 표준 전처리와 동일).
-    const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-    const STD: [f32; 3] = [0.229, 0.224, 0.225];
+    // OpenAI CLIP 가중치가 학습 때 쓴 정규화(open_clip 전처리·axes.rs와 같은 값). ImageNet 통계가 아니다.
+    const MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
+    const STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
 
     /// 추론 가속기 선택. **벤치 결과 CLIP 계열 모델은 CPU(int8) 병렬이 CoreML/WebGPU보다
     /// 빠르고 안정적**(GPU EP가 트랜스포머 그래프를 잘게 분할해 데이터 왕복 오버헤드가 큼)이라

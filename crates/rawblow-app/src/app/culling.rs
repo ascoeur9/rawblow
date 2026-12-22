@@ -8,7 +8,9 @@ use super::*;
 /// 2: CR3(ISO BMFF) Orientation 검출 — 세로 컷이 이제 바로 선 채로 채점된다. dhash는
 ///    회전 불변이 아니고(cull_ext.rs `dhash`), 얼굴·미적·CLIP 모델 입력도 정사각 리사이즈라
 ///    회전 전후 점수가 달라진다 → 한 폴더에 옛 점수와 새 점수가 섞이는 것을 막는다.
-const CULL_SIG_EPOCH: u32 = 2;
+/// 3: 미적 모델 입력 정규화를 CLIP 값으로 바로잡아 점수가 달라졌고, 연사·중복만 켠 실행도
+///    순위용 선명도를 계산한다(옛 캐시에는 그 값이 0으로 들어 있다).
+const CULL_SIG_EPOCH: u32 = 3;
 
 /// AF 측거점 모드 전용 세대. 이 모드에서만 서명에 섞어 AF를 끈 사용자의 캐시는 그대로 둔다.
 /// 1: 합초 측거점이 없는 사진의 초점이 0으로 캐시되던 버그 수정(전체 프레임 폴백) — 옛 0점 보고서 폐기.
@@ -74,6 +76,19 @@ pub(super) enum CullFact {
     ObjectMissing,
 }
 
+/// 얼굴·장르(YuNet), AI 선명도(CLIP), 객체 포함(YOLO) 조건에 어긋나 점수와 무관하게 탈락하는가.
+///   얼굴 있는 컷만 → 얼굴 없으면 탈락 / 장르 인물 → 얼굴 없으면 탈락 / 장르 풍경 → 얼굴 있으면 탈락.
+///   값이 없으면(모델 없음·계산 실패) 탈락시키지 않는다.
+pub(super) fn hard_filtered(c: &config::AiCullConfig, ex: Option<&CullExtra>) -> bool {
+    let Some(ex) = ex else { return false };
+    let face_bad = ex.face.is_some_and(|has| {
+        (c.use_face && !has) || (c.use_genre && if c.genre_portrait { !has } else { has })
+    });
+    let sharp_bad = c.use_sharp_ai && ex.sharp_ai.is_some_and(|s| s < c.sharp_min);
+    let object_bad = c.use_object && ex.object_match == Some(false);
+    face_bad || sharp_bad || object_bad
+}
+
 /// 한 장의 판정 근거를 만든다(#91). `apply_cull_verdicts`와 같은 입력·같은 규칙으로 계산하므로
 /// 표시되는 사유가 실제 판정과 일치한다. 확인할 수 없는 값(점수 없음)은 넣지 않는다.
 pub(super) fn build_cull_note(
@@ -88,8 +103,10 @@ pub(super) fn build_cull_note(
     if group.is_some_and(|g| !g.included) {
         return CullNote { outcome: CullOutcome::Excluded, primary, secondary };
     }
+    // 얼굴·AI 선명도·객체 조건에서 떨어진 컷은 순위를 다투지 않았으므로 순위는 근거가 아니다.
+    let ranked = !hard_filtered(c, ex);
     let top_n_mode = c.use_aesthetic && c.top_n > 0;
-    if top_n_mode {
+    if top_n_mode && ranked {
         let n = c.top_n;
         let fact = CullFact::TopN { rank: aesthetic_rank, n };
         if aesthetic_rank.is_some_and(|r| r <= n) {
@@ -1646,7 +1663,10 @@ impl RawBlowApp {
         let object_model_path: Option<PathBuf> = None;
         let need_object = object_model_path.is_some();
         // 디코드 해상도는 실제로 돌릴 검사(모델이 있는 검출기 포함)에 맞춘다 — cull_decode_edge.
-        let cull_edge = cull_decode_edge(cfg.use_focus, cfg.use_tilt, need_face, need_sharp, need_object);
+        // 연사·중복 그룹의 베스트는 미적 점수, 없으면 선명도로 고른다. 초점 검사를 꺼도 선명도는 재야
+        // 한다 — 재지 않으면 모두 0이라 늘 첫 컷이 남는다. 판정에는 쓰지 않는다.
+        let rank_sharp = (cfg.use_burst || cfg.use_dedup) && !cfg.use_focus && !criteria.use_aesthetic;
+        let cull_edge = cull_decode_edge(cfg.use_focus || rank_sharp, cfg.use_tilt, need_face, need_sharp, need_object);
         // GPU 모드: CoreML/WebGPU EP, intra 무관. 워커는 동시 세션으로 GPU 처리량을 채운다(메모리 ≈ N×모델).
         // CPU 모드: intra=1 세션을 코어 수만큼.
         let use_gpu = cfg.use_gpu && model_path.is_some();
@@ -1707,8 +1727,8 @@ impl RawBlowApp {
             || cfg.use_shutter_min
             || !cfg.camera_contains.trim().is_empty()
             || !cfg.lens_contains.trim().is_empty();
-        // 픽셀을 보는 검사가 없으면(「읽기 전용(프로텍트)만」·메타 필터·연사만 켠 실행) 디코딩을 건너뛴다(#142).
-        let need_pixels = cull_needs_pixels(criteria, need_face, need_sharp, need_object, need_dhash);
+        // 픽셀을 보는 검사가 없으면(「읽기 전용(프로텍트)만」·메타 필터만 켠 실행) 디코딩을 건너뛴다(#142).
+        let need_pixels = cull_needs_pixels(criteria, need_face, need_sharp, need_object, need_dhash, rank_sharp);
         let targets = std::sync::Arc::new(targets);
 
         // 캐시 서명: 검사 신호 + AF + 디코드 해상도 + 모델 식별자(임계값은 제외 → 임계만 바꿔
@@ -1727,6 +1747,7 @@ impl RawBlowApp {
             need_face.hash(&mut h);
             need_sharp.hash(&mut h);
             (need_object, object_class_idx).hash(&mut h);
+            rank_sharp.hash(&mut h);
             h.finish()
         };
         let cache = self.cull_cache.clone();
@@ -1847,7 +1868,7 @@ impl RawBlowApp {
                         }
                         // 미스: 디코드+CV(패닉 격리). 미적 추론은 2단계에서.
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            cull_decode_cv(path, criteria, use_af, cull_edge)
+                            cull_decode_cv(path, criteria, use_af, rank_sharp, cull_edge)
                         }))
                         .ok()
                         .flatten();
@@ -2174,6 +2195,21 @@ impl RawBlowApp {
         c: config::AiCullConfig,
     ) {
         let lang = self.lang;
+        // 미적 점수가 필요했는데 한 장도 못 얻었으면(모델 로드·추론 실패) 적용하지 않는다 —
+        // 상위 N장 모드는 점수 없는 컷을 탈락으로 보므로 폴더 전체가 탈락으로 바뀐다.
+        let (needed, unscored) = if c.use_aesthetic {
+            let missing = |a: &Option<f32>| rawblow_core::quality::finite_score(*a).is_none();
+            let need = results.iter().filter(|(_, cv, _)| needs_aesthetic(c.criteria(), c.top_n, *cv));
+            need.fold((0usize, 0usize), |(n, m), (.., a)| (n + 1, m + usize::from(missing(a))))
+        } else {
+            (0, 0)
+        };
+        if needed > 0 && unscored == needed {
+            self.toast_error(
+                tr(lang, "미적 점수를 한 장도 계산하지 못했습니다 — 결과를 적용하지 않아 기존 셀렉은 그대로입니다").into(),
+            );
+            return;
+        }
         // 지난 실행의 근거는 지운다(#91) — 이번에 판정하지 않은 사진(디코드 실패·범위 밖)에
         // 다른 설정으로 낸 옛 근거가 남아 보이지 않게.
         for it in &mut self.items {
@@ -2187,10 +2223,34 @@ impl RawBlowApp {
             (t.is_none(), t, *real)
         });
 
+        let meta_active = c.filter_orientation != config::OrientationFilter::Any
+            || c.use_iso_max
+            || c.use_focal_range
+            || c.use_aperture_max
+            || c.use_shutter_min
+            || !c.camera_contains.trim().is_empty()
+            || !c.lens_contains.trim().is_empty();
+        let meta_filter = c.meta_filter();
+
+        // 상위 N장은 고를 수 있는 컷 중에서 센다. 메타 조건 밖이거나 얼굴·선명도·객체 조건에서 떨어질
+        // 컷이 자리를 차지하면 N장보다 적게 남는다.
+        let mut ranked = results.clone();
+        if c.top_n > 0 {
+            for (real, _, a) in &mut ranked {
+                let ex = extras.get(real);
+                let meta_out = meta_active && !meta_filter.passes(&ex.map(|e| e.meta.clone()).unwrap_or_default());
+                if meta_out || hard_filtered(&c, ex) {
+                    *a = None;
+                }
+            }
+        }
         // 판정 근거(#91)용 미적 순위 — finalize와 같은 정렬.
-        let aesthetic_ranks = rawblow_core::quality::aesthetic_ranks(&results);
+        let aesthetic_ranks = rawblow_core::quality::aesthetic_ranks(&ranked);
         // 미적 설정에 따른 최종 Good/Bad 조합(top-N 랭킹 또는 임계). 코어의 테스트된 함수에 위임.
-        rawblow_core::quality::finalize_cull_verdicts(&mut results, c.use_aesthetic, c.top_n, c.aesthetic_min);
+        rawblow_core::quality::finalize_cull_verdicts(&mut ranked, c.use_aesthetic, c.top_n, c.aesthetic_min);
+        for (r, (_, v, _)) in results.iter_mut().zip(ranked) {
+            r.1 = v;
+        }
 
         // 점수 범위 수집(진단용 토스트).
         let scores: Vec<f32> = results.iter().filter_map(|(_, _, a)| *a).collect();
@@ -2202,42 +2262,11 @@ impl RawBlowApp {
             format!(" (P(good) {:.2}–{:.2})", min, max)
         };
 
-        // 얼굴/장르 하드필터(YuNet): 조건 불충족이면 탈락으로 강등(미적·CV 점수와 무관, #51 후속).
-        //   얼굴 있는 컷만 → 얼굴 없으면 탈락 / 장르 인물 → 얼굴 없으면 탈락 / 장르 풍경 → 얼굴 있으면 탈락.
-        //   face=None(모델 없음·미검출)은 안전하게 제외하지 않는다.
-        //   그룹 컬링 전에 반영해, 이 필터로 탈락할 컷이 연사·중복 유지 슬롯을 차지하지 않게 한다.
-        let face_excluded = |real: &usize| -> bool {
-            let ex = extras.get(real);
-            // 얼굴/장르(YuNet).
-            let face_bad = if c.use_face || c.use_genre {
-                match ex.and_then(|e| e.face) {
-                    Some(has) => {
-                        (c.use_face && !has)
-                            || (c.use_genre && c.genre_portrait && !has)
-                            || (c.use_genre && !c.genre_portrait && has)
-                    }
-                    None => false,
-                }
-            } else {
-                false
-            };
-            // AI 선명도(CLIP sharp 축): P(sharp) < sharp_min이면 탈락.
-            let sharp_bad = c.use_sharp_ai
-                && ex.and_then(|e| e.sharp_ai).map(|s| s < c.sharp_min).unwrap_or(false);
-            // 객체 포함(YOLO): 설정 클래스가 없으면 탈락.
-            let object_bad = c.use_object
-                && ex.and_then(|e| e.object_match).map(|has| !has).unwrap_or(false);
-            face_bad || sharp_bad || object_bad
-        };
+        // 얼굴·선명도·객체 조건 불충족이면 탈락으로 강등(미적·CV 점수와 무관, #51 후속).
+        // 그룹 컬링 전에 반영해, 이 필터로 탈락할 컷이 연사·중복 유지 슬롯을 차지하지 않게 한다.
+        let hard_out = |real: &usize| hard_filtered(&c, extras.get(real));
 
         // 그룹 컬링(메타 제외 → 연사 베스트 → 시각중복). 활성 시에만. None=제외(손대지 않음).
-        let meta_active = c.filter_orientation != config::OrientationFilter::Any
-            || c.use_iso_max
-            || c.use_focal_range
-            || c.use_aperture_max
-            || c.use_shutter_min
-            || !c.camera_contains.trim().is_empty()
-            || !c.lens_contains.trim().is_empty();
         let group_active = meta_active || c.use_burst || c.use_dedup;
         let group_verdicts: Vec<rawblow_core::cull_ext::GroupOutcome> = if group_active {
             use rawblow_core::cull_ext::{CullItem, GroupCullParams};
@@ -2246,7 +2275,7 @@ impl RawBlowApp {
                 .map(|(real, v, a)| {
                     let ex = extras.get(real);
                     CullItem {
-                        good: matches!(v, Verdict::Good) && !face_excluded(real),
+                        good: matches!(v, Verdict::Good) && !hard_out(real),
                         rank: 0.0,
                         aesthetic: *a,
                         sharp: Some(ex.map(|e| e.sharp).unwrap_or(0.0)),
@@ -2258,7 +2287,7 @@ impl RawBlowApp {
                 .collect();
             let p = GroupCullParams {
                 use_meta: meta_active,
-                meta_filter: c.meta_filter(),
+                meta_filter,
                 use_burst: c.use_burst,
                 burst_gap_secs: c.burst_gap_secs as i64,
                 burst_keep: c.burst_keep as usize,
@@ -2282,9 +2311,10 @@ impl RawBlowApp {
             .map(|(_, (real, ..))| *real)
             .collect();
         self.push_undo(&touched);
+        // 필터가 걸려 있으면 분류가 바뀐 컷이 목록에서 빠지거나 들어온다 — 보던 사진·선택을 붙들어 둔다(#102).
+        let keep = self.any_filter_active().then(|| self.filter_keep());
 
         for (i, (real, v, _)) in results.iter().enumerate() {
-            // 그룹 컬링 결과가 본 판정을 덮어쓴다(None=제외, 손대지 않음).
             // 그룹 컬링 결과가 본 판정을 덮어쓴다(included=false는 메타 제외 — 손대지 않음).
             let group = group_verdicts.get(i).copied();
             let is_good = match group {
@@ -2299,7 +2329,7 @@ impl RawBlowApp {
                 None => matches!(v, Verdict::Good),
             };
             // 얼굴/장르 하드필터로 강등.
-            let is_good = is_good && !face_excluded(real);
+            let is_good = is_good && !hard_out(real);
             let note = build_cull_note(&c, extras.get(real), aesthetic_ranks.get(real).copied(), group, is_good);
             let Some(it) = self.items.get_mut(*real) else { continue };
             it.cull_note = Some(note);
@@ -2317,12 +2347,21 @@ impl RawBlowApp {
             }
         }
         self.sidecar_dirty = true;
+        if let Some(keep) = keep {
+            self.relocate_after_filter(keep);
+        }
+        let fail_info = if unscored > 0 {
+            trf(lang, " · 미적 점수 계산 실패 {}장", &[&unscored.to_string()])
+        } else {
+            String::new()
+        };
         let cache_info = if cache_hits > 0 { trf(lang, " · 캐시 {}장", &[&cache_hits.to_string()]) } else { String::new() };
         let skip_info = if skipped > 0 { trf(lang, " · 제외 {}장", &[&skipped.to_string()]) } else { String::new() };
         self.toast_notice(format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
             trf(lang, "AI 컬링 완료 · 좋음 {} · 탈락 {}", &[&good.to_string(), &bad.to_string()]),
             score_info,
+            fail_info,
             skip_info,
             cache_info
         ));
@@ -2345,24 +2384,33 @@ pub(super) fn af_focus_regions(af: &rawblow_core::af::AfInfo, orient: u16) -> Ve
 /// 얼굴(YuNet)·객체(YOLO) 검출기의 고정 입력 변(face_detect.rs·object_detect.rs `SIDE`).
 const AI_DETECT_EDGE: u32 = 640;
 
-/// 컬링 디코드 해상도. 디코드가 실파이프라인 병목이라 켜진 검사 중 가장 디테일이 필요한 것에 맞춘다:
-///   초점 → 1024(블러 판별 디테일) / 얼굴·객체·AI 선명도 → 640(검출기 입력) / 기울기 → 512(엣지 방향) /
-///   그 외 256(노출은 해상도 무관, 미적은 224만 필요). 256은 썸네일(≤384) 경로라 EXIF 썸네일(~160px)이
-///   쓰여 검출기가 작은 얼굴·객체를 놓치고 탈락시킨다. AI 선명도(CLIP 224)도 썸네일 확대본이면 흐리게 잰다.
-///   640이면 HEIC도 요청의 75% 미만인 작은 썸네일 항목(heif.rs)을 건너뛴다.
 /// 이번 실행에 사진을 디코딩해야 하는가(#142). 픽셀을 보는 것은 초점·노출·수평·미적 채점,
-/// 얼굴·AI 선명도·객체 검출(모델이 있을 때만 켜짐), 시각 중복(dHash)뿐이다. 메타 필터·연사·
-/// 「읽기 전용(프로텍트)만」은 EXIF·파일 속성만 본다 — 연사 순위의 선명도도 초점 검사를 꺼 두면 0이다.
+/// 얼굴·AI 선명도·객체 검출(모델이 있을 때만 켜짐), 시각 중복(dHash), 연사·중복 그룹 순위용
+/// 선명도(`rank_sharp`)뿐이다. 메타 필터·「읽기 전용(프로텍트)만」은 EXIF·파일 속성만 본다.
 pub(super) fn cull_needs_pixels(
     criteria: rawblow_core::quality::CullCriteria,
     face: bool,
     sharp_ai: bool,
     object: bool,
     dhash: bool,
+    rank_sharp: bool,
 ) -> bool {
-    criteria.use_focus || criteria.use_exposure || criteria.use_tilt || criteria.use_aesthetic || face || sharp_ai || object || dhash
+    criteria.use_focus
+        || criteria.use_exposure
+        || criteria.use_tilt
+        || criteria.use_aesthetic
+        || face
+        || sharp_ai
+        || object
+        || dhash
+        || rank_sharp
 }
 
+/// 컬링 디코드 해상도. 디코드가 실파이프라인 병목이라 켜진 검사 중 가장 디테일이 필요한 것에 맞춘다:
+///   초점 → 1024(블러 판별 디테일) / 얼굴·객체·AI 선명도 → 640(검출기 입력) / 기울기 → 512(엣지 방향) /
+///   그 외 256(노출은 해상도 무관, 미적은 224만 필요). 256은 썸네일(≤384) 경로라 EXIF 썸네일(~160px)이
+///   쓰여 검출기가 작은 얼굴·객체를 놓치고 탈락시킨다. AI 선명도(CLIP 224)도 썸네일 확대본이면 흐리게 잰다.
+///   640이면 HEIC도 요청의 75% 미만인 작은 썸네일 항목(heif.rs)을 건너뛴다.
 pub(super) fn cull_decode_edge(focus: bool, tilt: bool, face: bool, sharp_ai: bool, object: bool) -> u32 {
     if focus {
         AI_CULL_EDGE
@@ -2381,6 +2429,7 @@ pub(super) fn cull_decode_cv(
     path: &std::path::Path,
     criteria: rawblow_core::quality::CullCriteria,
     use_af: bool,
+    rank_sharp: bool,
     max_edge: u32,
 ) -> Option<(
     rawblow_core::decode::DecodedImage,
@@ -2393,7 +2442,8 @@ pub(super) fn cull_decode_cv(
     )
     .ok()?;
     // 켜진 신호만 계산. AF 영역 초점을 쓸 땐 전체 프레임 초점은 건너뛴다(중복 제거).
-    let want_whole_focus = criteria.use_focus && !use_af;
+    // `rank_sharp`면 초점 검사를 꺼도 그룹 순위용으로 잰다(판정은 `use_focus`만 본다).
+    let want_whole_focus = (criteria.use_focus && !use_af) || rank_sharp;
     let mut q = rawblow_core::quality::analyze_selective(
         &img,
         criteria.use_exposure,
@@ -2673,8 +2723,8 @@ mod tests {
         });
         img.save(&p).unwrap();
         let crit = rawblow_core::quality::CullCriteria::default();
-        let (_, af, _) = super::cull_decode_cv(&p, crit, true, 1024).expect("decode");
-        let (_, whole, _) = super::cull_decode_cv(&p, crit, false, 1024).expect("decode");
+        let (_, af, _) = super::cull_decode_cv(&p, crit, true, false, 1024).expect("decode");
+        let (_, whole, _) = super::cull_decode_cv(&p, crit, false, false, 1024).expect("decode");
         assert!(af.focus.sharpness > 0.0, "AF 정보 없으면 0점이 되면 안 됨");
         assert_eq!(af.focus, whole.focus);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2767,7 +2817,7 @@ mod tests {
         assert_eq!(labels, vec![Reject, Pick, Unrated, Pick, Unrated]);
     }
 
-    /// #142: 픽셀을 보는 검사가 없으면 디코딩하지 않는다. 메타 필터·연사·프로텍트는 픽셀이 필요 없다.
+    /// #142: 픽셀을 보는 검사가 없으면 디코딩하지 않는다. 메타 필터·프로텍트는 픽셀이 필요 없다.
     #[test]
     fn only_pixel_checks_need_decoding() {
         use super::cull_needs_pixels;
@@ -2778,19 +2828,20 @@ mod tests {
             use_aesthetic: false,
             ..rawblow_core::config::AiCullConfig::default().criteria()
         };
-        assert!(!cull_needs_pixels(none, false, false, false, false), "프로텍트·메타·연사만이면 디코딩 없음");
+        assert!(!cull_needs_pixels(none, false, false, false, false, false), "프로텍트·메타만이면 디코딩 없음");
         for c in [
             rawblow_core::quality::CullCriteria { use_focus: true, ..none },
             rawblow_core::quality::CullCriteria { use_exposure: true, ..none },
             rawblow_core::quality::CullCriteria { use_tilt: true, ..none },
             rawblow_core::quality::CullCriteria { use_aesthetic: true, ..none },
         ] {
-            assert!(cull_needs_pixels(c, false, false, false, false));
+            assert!(cull_needs_pixels(c, false, false, false, false, false));
         }
-        assert!(cull_needs_pixels(none, true, false, false, false), "얼굴");
-        assert!(cull_needs_pixels(none, false, true, false, false), "AI 선명도");
-        assert!(cull_needs_pixels(none, false, false, true, false), "객체");
-        assert!(cull_needs_pixels(none, false, false, false, true), "시각 중복");
+        assert!(cull_needs_pixels(none, true, false, false, false, false), "얼굴");
+        assert!(cull_needs_pixels(none, false, true, false, false, false), "AI 선명도");
+        assert!(cull_needs_pixels(none, false, false, true, false, false), "객체");
+        assert!(cull_needs_pixels(none, false, false, false, true, false), "시각 중복");
+        assert!(cull_needs_pixels(none, false, false, false, false, true), "연사·중복 순위용 선명도");
     }
 
     /// #142: 「읽기 전용(프로텍트)만」 실행은 디코딩을 건너뛴다 — 열 수 없는 경로(Z:/cull/…)여도
