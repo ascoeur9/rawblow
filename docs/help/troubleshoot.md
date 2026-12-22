@@ -10,6 +10,8 @@ RAW: `.ARW` `.CR2` `.CR3` `.NEF` `.ORF` `.RW2` `.RAF` `.DNG` `.PEF` `.SRW` `.RAW
 
 일반 이미지: `.JPG` `.JPEG` `.PNG` `.WEBP` `.HEIC` `.HEIF` `.TIF` `.TIFF`
 
+확장자가 `.JPG`인데 실제 형식이 PNG·WebP·TIFF·HEIC인 파일도 내용을 보고 엽니다.
+
 HEIC 등 일부 포맷은 OS 디코더에 기댑니다. Windows에서 HEIC가 안 열리면 OS 확장(HEIF 미디어)이 없는 경우가 많습니다.
 
 목록에 없는 바디도 임베디드 프리뷰로 보이는 경우가 많습니다. 회색 화면, 깨짐, 강제종료가 나면 [이슈](https://github.com/ascoeur9/rawblow/issues)나 hare.rinko@gmail.com으로 바디와 포맷을 알려 주세요.
@@ -46,6 +48,8 @@ HEIC 등 일부 포맷은 OS 디코더에 기댑니다. Windows에서 HEIC가 �
 3. 폴더 안 `.rawblow/session.json`을 다른 프로그램이 잠그지 않았는지
 
 손상된 `session.json`은 `.corrupt`로 치우고, 있으면 `session.json.bak`으로 복구를 시도합니다.
+
+폴더를 열 때 `.rawblow/session.json`이 있는데 읽지 못하면(NAS 연결 끊김, 다른 프로그램이 잠근 경우) `셀렉 읽기 실패: … — 기존 셀렉을 덮어쓰지 않도록 다시 읽힐 때까지 저장을 미룹니다`가 뜹니다. 앱이 몇 초마다 다시 읽어 보다가 읽히면 `기존 셀렉을 다시 불러왔습니다`를 띄우고 화면에 되살립니다. 그사이 새로 매긴 라벨·별점·태그는 그대로 두고 나머지만 채웁니다.
 
 폴더를 바꾸기 직전에 저장이 실패하면 `이전 폴더(…) 셀렉 저장 실패 — 최근 변경이 유실될 수 있습니다`.
 
