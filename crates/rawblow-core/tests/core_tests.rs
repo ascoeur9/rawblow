@@ -2179,6 +2179,91 @@ fn transfer_split_rerun_into_source_root_leaves_files_in_place() {
     }
 }
 
+// ── 정리·전송 이동과 분류 기록 ─────────────────────────────────────
+
+/// 하위 폴더에 있던 사진을 「정리 → 이동」으로 옮겨도 라벨·별점이 새 자리로 따라간다.
+/// 파일명이 겹쳐 새 이름이 붙은 사진도 마찬가지다.
+#[test]
+fn moved_files_keep_their_labels_after_reopen() {
+    use rawblow_core::organize::{organize, OrganizeKey, OrganizeRequest};
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    for (d, label_byte) in [("day1", b"1"), ("day2", b"2")] {
+        std::fs::create_dir(r.join(d)).unwrap();
+        std::fs::write(r.join(d).join("DSC_0001.JPG"), label_byte).unwrap();
+    }
+    std::fs::write(r.join("day1/DSC_0002.JPG"), b"3").unwrap();
+    let mut e = scan::scan_folder(r, true, rawblow_core::SortOrder::Name);
+    for (i, x) in e.iter_mut().enumerate() {
+        x.label = Label::Pick;
+        x.stars = i as u8 + 1;
+    }
+    let want: std::collections::BTreeMap<Vec<u8>, u8> =
+        e.iter().map(|x| (std::fs::read(&x.display).unwrap(), x.stars)).collect();
+    sidecar::save_scoped(r, &e, true).unwrap();
+
+    let rep = organize(&OrganizeRequest {
+        entries: &e,
+        key: OrganizeKey::Date,
+        action: transfer::Action::Move,
+        dest_root: r.to_path_buf(),
+        conflict: transfer::ConflictPolicy::AutoIncrement,
+    });
+    assert_eq!(rep.moved.len(), 3);
+    assert_eq!(rep.renamed.len(), 1, "같은 이름 하나는 새 이름이 붙는다");
+
+    let moved = rep.moved.iter().cloned().collect();
+    assert!(e.iter_mut().all(|x| x.relocate(&moved)));
+    sidecar::save_scoped(r, &e, true).unwrap();
+
+    let mut again = scan::scan_folder(r, true, rawblow_core::SortOrder::Name);
+    sidecar::apply(&sidecar::load(r).unwrap(), &mut again, r);
+    let got: std::collections::BTreeMap<Vec<u8>, u8> =
+        again.iter().map(|x| (std::fs::read(&x.display).unwrap(), x.stars)).collect();
+    assert_eq!(got, want, "내용이 같은 사진에 같은 별점");
+    assert!(again.iter().all(|x| x.label == Label::Pick));
+}
+
+/// 원본을 남기는 복사는 옮긴 기록이 없다(분류를 새 경로로 돌리면 원본이 분류를 잃는다).
+#[test]
+fn copy_reports_no_moved_files() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    std::fs::write(r.join("A.JPG"), b"x").unwrap();
+    let mut e = scan::scan_folder(r, false, rawblow_core::SortOrder::Name);
+    e[0].label = Label::Pick;
+    for (action, n) in [(transfer::Action::Copy, 0), (transfer::Action::Move, 1)] {
+        let out = t.path().join(format!("{action:?}"));
+        let rep = transfer::execute(&pick_req(&e, action, &out));
+        assert_eq!((rep.transferred, rep.moved.len()), (1, n), "{action:?}: {:?}", rep.failed);
+    }
+}
+
+/// 윈도우·맥처럼 대소문자를 구분하지 않는 디스크에서는 `jpg`와 `JPG`가 같은 폴더다.
+/// 리눅스에서는 심볼릭 링크로 흉내 낸다.
+#[cfg(unix)]
+#[test]
+fn organize_by_extension_leaves_files_already_in_the_same_folder() {
+    use rawblow_core::organize::{organize, OrganizeKey, OrganizeRequest};
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    std::fs::create_dir(r.join("jpg")).unwrap();
+    std::fs::write(r.join("jpg/DSC_0001.JPG"), b"x").unwrap();
+    let e = scan::scan_folder(r, true, rawblow_core::SortOrder::Name);
+    if !r.join("JPG").exists() {
+        std::os::unix::fs::symlink(r.join("jpg"), r.join("JPG")).unwrap();
+    }
+    let rep = organize(&OrganizeRequest {
+        entries: &e,
+        key: OrganizeKey::Extension,
+        action: transfer::Action::Move,
+        dest_root: r.to_path_buf(),
+        conflict: transfer::ConflictPolicy::AutoIncrement,
+    });
+    assert_eq!((rep.in_place, rep.transferred), (1, 0));
+    assert!(r.join("jpg/DSC_0001.JPG").exists());
+}
+
 // ── 사이드카를 못 읽는 순간 ────────────────────────────────────────
 
 /// `session.json`이 있는데 읽지 못한 것(NAS 끊김·잠금)은 '없음'과 구분하고, 그 상태로는 저장하지 않는다.

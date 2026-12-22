@@ -98,6 +98,20 @@ pub struct TransferReport {
     /// Move에서 대상 복사는 성공했으나 원본 삭제가 실패해 **원본이 그대로 남은** 파일들(#63).
     /// 전송 자체는 성공(transferred에 포함)으로 세되, 사용자에게 원본 잔존을 정직하게 알리려고 기록한다.
     pub remove_failed: Vec<PathBuf>,
+    /// Move로 자리를 옮긴 파일(원래 경로 → 새 경로). 원본이 남은 파일은 `remove_failed`에만 든다.
+    /// 앱이 분류 기록을 새 경로로 이어 붙이는 데 쓴다.
+    pub moved: Vec<(PathBuf, PathBuf)>,
+}
+
+impl TransferReport {
+    /// 이동에 성공한 파일을 기록한다. 원본이 지워지지 않았으면 원본 잔존으로 센다(#63).
+    pub(crate) fn note_moved(&mut self, src: &Path, dst: &Path) {
+        if src.exists() {
+            self.remove_failed.push(src.to_path_buf());
+        } else {
+            self.moved.push((src.to_path_buf(), dst.to_path_buf()));
+        }
+    }
 }
 
 /// 전송/정리 진행 상황(#35). 백그라운드 스레드가 파일마다 콜백으로 보고하고,
@@ -422,8 +436,8 @@ pub fn execute_with_progress(
                         Some(Kind::Image) => report.image_count += 1,
                         None => {}
                     }
-                    if req.action == Action::Move && src.exists() {
-                        report.remove_failed.push(src.clone());
+                    if req.action == Action::Move {
+                        report.note_moved(&src, &dst);
                     }
                     let final_name = conflict_renamed.unwrap_or(out_name);
                     if final_name != file_name {
@@ -492,7 +506,7 @@ pub fn rename_preview(req: &TransferRequest, limit: usize) -> Vec<(String, Strin
 }
 
 /// rename 우선, 교차 디바이스면 copy+remove로 이동. 부분 실패 시 상태를 정리한다:
-/// - copy 실패(디스크풀 등) → 대상의 불완전 사본을 제거하고 오류 반환(잘린 파일 잔존 방지).
+/// - copy 실패(디스크풀 등)·크기 불일치 → 임시 사본을 제거하고 오류 반환(원본은 그대로).
 /// - copy 성공 후 원본 삭제 실패 → **성공으로 처리**. 파일은 이미 대상에 온전히 있으므로,
 ///   실패로 보고하면 재시도가 `_001` 중복본을 만든다(원본 잔존이 중복 생성보다 안전).
 ///   Windows에서 흔한 원인인 읽기전용 속성(메모리카드에서 온 파일)은 해제 후 1회 재시도한다.
@@ -505,15 +519,109 @@ pub(crate) fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     copy_then_remove(src, dst)
 }
 
-/// 덮어쓰지 않는 복사. 대상이 이미 있으면 실패하고, 복사 도중 실패하면 불완전 사본을 지운다
-/// (대상은 직전까지 없었으므로 지워도 남의 파일이 아니다).
+/// 덮어쓰지 않는 복사. 대상이 이미 있으면 실패하고, 복사 도중 실패하면 임시 사본을 지운다.
 pub(crate) fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_via_temp(src, dst, false)
+}
+
+/// 대상 폴더의 임시 이름에 복사하고, 크기가 원본과 같은 것을 확인한 뒤 최종 이름으로 바꾼다.
+/// 복사 도중 앱이 꺼지거나 전원이 나가도 **최종 이름에는 온전한 파일만** 있다 — 예전엔 최종 이름에
+/// 바로 써서, 잘린 사본이 남고 다시 실행하면 온전한 사본이 `_001`이 됐다.
+/// `durable`이면 디스크에 닿은 것까지 확인한다. 원본을 지우는 이동에서만 쓴다(복사는 원본이 남는다).
+fn copy_via_temp(src: &Path, dst: &Path, durable: bool) -> std::io::Result<()> {
     ensure_absent(dst)?;
-    if let Err(e) = std::fs::copy(src, dst) {
-        let _ = std::fs::remove_file(dst);
-        return Err(e);
+    let tmp = part_path_for(dst);
+    let copy = || -> std::io::Result<()> {
+        std::fs::copy(src, &tmp)?;
+        let (want, got) = (std::fs::metadata(src)?.len(), std::fs::metadata(&tmp)?.len());
+        if want != got {
+            return Err(std::io::Error::other(format!("size mismatch after copy: {got} of {want} bytes")));
+        }
+        if durable {
+            flush_to_disk(&tmp)?;
+        }
+        ensure_absent(dst)?; // 복사하는 사이 같은 이름이 생겼으면 덮어쓰지 않는다(rename은 조용히 대체).
+        rename_part(&tmp, dst)
+    };
+    copy().inspect_err(|_| remove_part(&tmp))
+}
+
+/// 복사 중에만 쓰는 이름. 지원 확장자가 아니라서 앱이 스캔하지 않는다. 원래 파일명을 넣으면
+/// 이름이 긴 파일에서 길이 제한(255바이트)을 넘을 수 있어 넣지 않는다.
+fn part_path_for(dst: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    dst.with_file_name(format!(".rawblow-{}-{seq}.part", std::process::id()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rename_part(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dst)
+}
+
+/// 맥 Finder의 「잠금」(uchg)은 사본에도 따라오고, 잠긴 파일은 이름을 바꿀 수 없다.
+/// 잠시 풀고 이름을 바꾼 뒤 원래대로 잠근다.
+#[cfg(target_os = "macos")]
+fn rename_part(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    let locked = mac_unlock(tmp);
+    std::fs::rename(tmp, dst)?;
+    if let Some(flags) = locked {
+        let _ = mac_set_flags(dst, flags);
     }
     Ok(())
+}
+
+/// 잠긴 파일이면 풀고 원래 플래그를 돌려준다. 안 잠겼으면 None.
+#[cfg(target_os = "macos")]
+fn mac_unlock(path: &Path) -> Option<u32> {
+    use std::os::macos::fs::MetadataExt;
+    const LOCKED: u32 = 0x2 | 0x4; // UF_IMMUTABLE | UF_APPEND
+    let flags = std::fs::symlink_metadata(path).ok()?.st_flags();
+    (flags & LOCKED != 0 && mac_set_flags(path, flags & !LOCKED).is_ok()).then_some(flags)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_set_flags(path: &Path, flags: u32) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn chflags(path: *const std::ffi::c_char, flags: std::ffi::c_uint) -> std::ffi::c_int;
+    }
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: c는 호출이 끝날 때까지 살아 있는 NUL 종료 문자열이다.
+    match unsafe { chflags(c.as_ptr(), flags) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// 임시 사본을 지운다. 읽기 전용 원본의 사본은 윈도우에서 읽기 전용이라 한 번에 안 지워진다.
+fn remove_part(tmp: &Path) {
+    #[cfg(target_os = "macos")]
+    mac_unlock(tmp);
+    if std::fs::remove_file(tmp).is_err() {
+        retry_remove_readonly(tmp);
+    }
+}
+
+/// 파일 내용을 디스크까지 내려보낸다. 디스크 오류·용량 부족만 실패로 본다 — 네트워크 드라이브처럼
+/// 이 동작을 지원하지 않는 곳에서 이동 자체가 막히지 않게.
+fn flush_to_disk(path: &Path) -> std::io::Result<()> {
+    // 윈도우는 쓰기로 연 파일만 내려보낼 수 있다. 읽기 전용 사본이면 건너뛴다(크기 확인은 이미 했다).
+    let file = std::fs::OpenOptions::new().write(true).open(path).or_else(|_| std::fs::File::open(path))?;
+    match file.sync_all() {
+        Err(e) if is_media_error(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn is_media_error(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    const EIO: i32 = 5;
+    #[cfg(windows)]
+    const EIO: i32 = 1117; // ERROR_IO_DEVICE
+    e.raw_os_error() == Some(EIO)
+        || matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded)
 }
 
 /// 전송·정리의 마지막 방어선: 대상 경로에 무엇이든 있으면 AlreadyExists.
@@ -527,11 +635,7 @@ fn ensure_absent(dst: &Path) -> std::io::Result<()> {
 
 /// 교차 디바이스 이동 폴백 본체(위 계약 참조). move_file에서 분리해 직접 테스트한다.
 fn copy_then_remove(src: &Path, dst: &Path) -> std::io::Result<()> {
-    ensure_absent(dst)?; // 아래 정리 remove_file이 기존 파일을 지우지 않게 먼저 막는다.
-    if let Err(e) = std::fs::copy(src, dst) {
-        let _ = std::fs::remove_file(dst); // 불완전 사본 정리(없으면 무시)
-        return Err(e);
-    }
+    copy_via_temp(src, dst, true)?; // 크기 확인·디스크 기록까지 끝난 뒤에만 원본을 지운다.
     if std::fs::remove_file(src).is_err() {
         retry_remove_readonly(src);
     }
@@ -667,6 +771,37 @@ mod tests {
         copy_then_remove(&src, &dst).unwrap();
         assert!(!src.exists());
         assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
+    }
+
+    /// 최종 이름에 바로 쓰지 않는다: 복사가 끝나면 임시 파일이 남지 않고, 읽기 전용 원본도 옮겨진다.
+    #[test]
+    fn copy_leaves_only_the_final_name() {
+        type Op = fn(&Path, &Path) -> std::io::Result<()>;
+        let ops: [(&str, Op); 2] = [("copy_file", copy_file), ("copy_then_remove", copy_then_remove)];
+        for (name, op) in ops {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("a.jpg");
+            let out = tmp.path().join("out");
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(&src, b"payload").unwrap();
+            let mut perm = src.metadata().unwrap().permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(&src, perm).unwrap();
+            op(&src, &out.join("a.jpg")).unwrap();
+            let names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names, ["a.jpg"], "{name}");
+            assert_eq!(std::fs::read(out.join("a.jpg")).unwrap(), b"payload", "{name}");
+        }
+    }
+
+    /// 임시 이름은 지원 확장자가 아니어야 한다 — 복사 도중 폴더를 열어도 잘린 사진이 목록에 안 뜬다.
+    #[test]
+    fn part_name_is_never_scanned() {
+        let a = part_path_for(Path::new("/out/DSC_0001.NEF"));
+        let b = part_path_for(Path::new("/out/DSC_0001.NEF"));
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(Path::new("/out")));
+        assert!(crate::model::kind_of(&a).is_none());
     }
 
     #[test]

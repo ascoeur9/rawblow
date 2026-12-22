@@ -1849,6 +1849,7 @@ impl eframe::App for RawBlowApp {
         self.frame_ms = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
         self.last_frame = now;
         self.apply_display_color(frame);
+        self.guard_close_during_job(ctx);
 
         // [개발 전용] 벤치 모드: env RB_BENCH 설정 시 그리드를 자동 스크롤하며 썸네일 채움을 기록.
         // 디버그 빌드에만 포함(릴리즈 바이너리에는 들어가지 않음).
@@ -2006,6 +2007,7 @@ impl eframe::App for RawBlowApp {
     /// on_exit는 "glow" 피처가 켜져 있으면 `on_exit(&mut self, Option<&glow::Context>)`인데,
     /// 이 앱은 default-features=false + wgpu 빌드(glow 미포함)라 인자 없는 형태다.
     fn on_exit(&mut self) {
+        self.stop_job_on_exit();
         if self.sidecar_dirty {
             // 결과는 버린다 — 창이 이미 닫히는 중이라 실패해도 알릴 UI가 없다(재시도 불가,
             // 다음 실행이 직전 정상 사이드카를 복원하는 것이 최선의 폴백).

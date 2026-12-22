@@ -522,6 +522,17 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
             }
         }
     }
+    // 유닉스는 실제 폴더(장치·inode)로도 본다 — 대소문자를 무시하는 맥 디스크의 `jpg`와 `JPG`는
+    // 경로 글자가 달라도 한 폴더다.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (a.metadata(), b.metadata()) {
+            if ma.ino() != 0 && ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
     let na = norm(a);
     let nb = norm(b);
     if na.as_os_str().is_empty() || nb.as_os_str().is_empty() {

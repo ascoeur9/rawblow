@@ -169,6 +169,9 @@ pub fn organize_with_progress(
     on_progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> TransferReport {
     use crate::model::{kind_of, Kind};
+    use std::collections::{BTreeMap, HashMap};
+    // (원본 폴더, 대상 폴더)가 같은 폴더인지. 디스크를 보는 판정이라 파일마다 다시 하지 않는다.
+    let mut same_dir: HashMap<(PathBuf, PathBuf), bool> = HashMap::new();
     let mut report = TransferReport::default();
     let total: usize = req.entries.iter().map(|e| e.members.len()).sum();
     let mut progress = Progress {
@@ -197,7 +200,15 @@ pub fn organize_with_progress(
             };
             let folder = entry_folder.clone().unwrap_or_else(|| ext_folder(src));
             let target_dir = req.dest_root.join(&folder);
-            if src.parent() == Some(target_dir.as_path()) {
+            // 경로 글자가 아니라 실제 폴더로 비교한다. 윈도우·맥에서 이미 있는 `jpg`와 분류가 만드는
+            // `JPG`는 같은 폴더라, 글자로 비교하면 제자리 파일이 `_001`로 바뀌거나 사본이 생긴다.
+            let in_place = src.parent().is_some_and(|p| {
+                p == target_dir
+                    || *same_dir
+                        .entry((p.to_path_buf(), target_dir.clone()))
+                        .or_insert_with(|| crate::config::same_folder(p, &target_dir))
+            });
+            if in_place {
                 report.in_place += 1;
                 progress.done += 1;
                 continue;
@@ -205,7 +216,6 @@ pub fn organize_with_progress(
             jobs.push((src.clone(), file_name, target_dir));
         }
 
-        use std::collections::BTreeMap;
         let mut by_dir: BTreeMap<PathBuf, Vec<(PathBuf, String)>> = BTreeMap::new();
         for (src, file_name, target_dir) in jobs {
             by_dir.entry(target_dir).or_default().push((src, file_name));
@@ -246,8 +256,8 @@ pub fn organize_with_progress(
                             Some(Kind::Image) => report.image_count += 1,
                             None => {}
                         }
-                        if req.action == Action::Move && src.exists() {
-                            report.remove_failed.push(src.clone());
+                        if req.action == Action::Move {
+                            report.note_moved(&src, &dst);
                         }
                         if let Some(new_name) = conflict_renamed {
                             if new_name != file_name {
