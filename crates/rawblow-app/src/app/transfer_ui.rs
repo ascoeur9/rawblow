@@ -397,8 +397,8 @@ impl RawBlowApp {
                                     ui,
                                     &[
                                         (tr(lang, "한 폴더로"), "selected"),
-                                        (tr(lang, "라벨별 (QWER)"), "pick/hold"),
-                                        (tr(lang, "별점별 (12345)"), "1–5star"),
+                                        (tr(lang, "라벨별"), "pick/hold"),
+                                        (tr(lang, "별점별"), "1–5star"),
                                         (tr(lang, "색 태그별"), "@tag"),
                                     ],
                                     split_sel,

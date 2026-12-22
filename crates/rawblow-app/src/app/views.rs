@@ -1631,13 +1631,17 @@ impl RawBlowApp {
             }
         }
         if let Some(note) = &it.cull_note {
+            // 키는 저장된 단축키(#123). 키가 없으면 누를 키 안내도 없다.
             let hint = if self.show_exif {
-                crate::i18n::tr(lang, "AI 제안일 뿐 확정 판정이 아닙니다 — 최종 선택은 직접 확인하세요")
+                Some(crate::i18n::tr(lang, "AI 제안일 뿐 확정 판정이 아닙니다 — 최종 선택은 직접 확인하세요").to_string())
             } else {
-                crate::i18n::tr(lang, "I: 판정 근거 자세히")
+                first_key_caption(&self.cfg.shortcuts, ShortcutAction::Exif)
+                    .map(|key| crate::i18n::trf(lang, "{}: 판정 근거 자세히", &[&key]))
             };
-            hud_text(ui, Pos2::new(area.left() + 16.0, y), Align2::LEFT_BOTTOM, hint, mono(10.0), theme::INK3);
-            y -= 16.0;
+            if let Some(hint) = hint {
+                hud_text(ui, Pos2::new(area.left() + 16.0, y), Align2::LEFT_BOTTOM, &hint, mono(10.0), theme::INK3);
+                y -= 16.0;
+            }
             let lines = culling::cull_note_lines(lang, note, self.show_exif);
             for line in lines.iter().rev() {
                 hud_text(ui, Pos2::new(area.left() + 16.0, y), Align2::LEFT_BOTTOM, line, mono(12.0), theme::INK2);
