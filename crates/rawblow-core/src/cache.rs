@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 ///    (decode.rs `finish()`가 저장 전에 회전) 키는 경로·크기·mtime만 쓴다 — 원본 파일은
 ///    그대로이므로 버전을 올리지 않으면 이미 캐시된 CR3 썸네일·프리뷰가 영영 눕혀진 채로
 ///    남고 ORIG만 바로 서는 불일치가 생긴다.
-const CACHE_VERSION: u32 = 2;
+/// 3: 회색조·CMYK 프로파일 사진의 색, 깨진 EXIF 항목이 있는 사진의 회전, 4000px대 임베디드
+///    프리뷰의 크기를 바로잡았다. 모두 캐시에 저장되는 픽셀이 달라지는 수정이다.
+const CACHE_VERSION: u32 = 3;
 /// HEIC/HEIF 키에만 섞는 염. v0.6.1은 HEIC 썸네일을 **회전 없이** 저장했다(컨테이너 JPEG를
 /// orient=1로 디코딩). v0.6.2가 회전을 고쳐도 키가 같으면 그 눕힌 썸네일이 계속 뜬다 —
 /// CACHE_VERSION을 올리면 모든 포맷 캐시가 날아가므로 HEIC만 무효화한다.

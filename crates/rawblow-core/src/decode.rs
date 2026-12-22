@@ -194,6 +194,9 @@ fn decode_file_inner(path: &Path, opts: DecodeOptions) -> Result<DecodedImage, D
                         }
                         tried = sz;
                         if let Ok(prefix) = read_prefix(path, sz) {
+                            if !prefix.starts_with(&JPEG_SOI) {
+                                break; // 확장자만 .jpg — 아래에서 내용을 보고 푼다
+                            }
                             if let Some(img) = decode_best_embedded(&prefix, true, orient, opts.max_edge, preview_min_edge()) {
                                 return Ok(img);
                             }
@@ -201,7 +204,14 @@ fn decode_file_inner(path: &Path, opts: DecodeOptions) -> Result<DecodedImage, D
                     }
                 }
                 let bytes = read_whole(path)?;
-                let mut img = decode_jpeg_scaled(&bytes, orient, opts.max_edge)?;
+                let mut img = if bytes.starts_with(&JPEG_SOI) {
+                    decode_jpeg_scaled(&bytes, orient, opts.max_edge)?
+                } else if crate::bmff::is_bmff(&bytes) {
+                    // 확장자만 .jpg인 HEIC(휴대폰에서 이름만 바뀐 파일 등). 회전은 컨테이너 값을 쓴다.
+                    crate::heif::decode_bytes(&bytes, opts.max_edge, opts.full_raw)?
+                } else {
+                    decode_other_image(path, orient, opts.max_edge)?
+                };
                 // 본 이미지 전체를 푼 경로 = 원본 그 자체. ORIG 요청이면 성공으로 표시한다(#109).
                 // (ORIG_EDGE=8192 GPU 한계로 축소됐더라도 "가진 최대 해상도"라는 의미에서 원본이다.) —
                 // 안 그러면 캐시가 "원본 아님"으로 기록해 매 프레임 재요청·토스트가 반복된다.
@@ -671,8 +681,10 @@ fn decode_ifd_embedded(
                 // eff_scale = le/4: jpeg-decoder가 정확히 1/4 DCT를 선택하도록 하는 타깃.
                 // eff_scale >= max_edge면(예: Sony 8736px, 2184 > 1920) finish()가 max_edge로 다운스케일 → 1920px 출력.
                 // eff_scale < max_edge면(예: CR2 5616px, 1404 < 1920) 1404px 출력 — GPU가 표시 시 스트레칭.
+                // 1/4이 요청의 62.5%(1920 요청이면 1200px)에 못 미치면 눈에 띄게 뭉개지므로 쓰지 않는다
+                // (예: 4256px → 1064px). 그때는 1/2로 풀어 요청 크기를 채운다.
                 let eff_scale = match max_edge {
-                    Some(me) if le > me * 2 => Some(le / 4),
+                    Some(me) if le > me * 2 && le / 4 * 8 >= me * 5 => Some(le / 4),
                     _ => max_edge,
                 };
                 let result = if eff_scale != max_edge {
@@ -742,9 +754,30 @@ fn try_jpeg_decoder_scaled(
     if w == 0 || h == 0 {
         return None;
     }
-    let rgba = pixels_to_rgba(&pixels, w, h, info.pixel_format).ok()?;
+    let rgba = pixels_to_rgba(&pixels, w, h, info.pixel_format, has_adobe_marker(bytes)).ok()?;
     let img = image::RgbaImage::from_raw(w, h, rgba)?;
     Some((DynamicImage::ImageRgba8(img), icc))
+}
+
+/// 본 이미지 스캔(SOS) 앞에 Adobe APP14 마커가 있는가. CMYK 값의 저장 방향을 가른다.
+fn has_adobe_marker(bytes: &[u8]) -> bool {
+    let mut i = 2usize; // SOI 다음
+    while i + 4 <= bytes.len() && bytes[i] == 0xFF {
+        let marker = bytes[i + 1];
+        if marker == 0xFF {
+            i += 1; // 채움 바이트
+            continue;
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            return false;
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if marker == 0xEE && bytes.get(i + 4..i + 9) == Some(b"Adobe".as_slice()) {
+            return true;
+        }
+        i += 2 + len.max(2);
+    }
+    false
 }
 
 /// jpeg-decoder 픽셀 포맷 → RGBA8.
@@ -753,6 +786,7 @@ fn pixels_to_rgba(
     w: u32,
     h: u32,
     fmt: jpeg_decoder::PixelFormat,
+    adobe: bool,
 ) -> Result<Vec<u8>, DecodeError> {
     use jpeg_decoder::PixelFormat::*;
     let n = (w as usize) * (h as usize);
@@ -797,12 +831,14 @@ fn pixels_to_rgba(
             if px.len() < n * 4 {
                 return Err(DecodeError::Decode("jpeg: short cmyk".into()));
             }
-            // Adobe JPEG의 CMYK는 보통 반전 저장 → (255-x)로 되돌린 뒤 RGB로.
+            // jpeg-decoder는 CMYK를 항상 (255 - 저장값)으로 돌려준다. Adobe JPEG은 잉크 양을 반전해
+            // 저장하므로 그 값이 곧 잉크 양이고, Adobe 마커가 없는 파일만 한 번 더 뒤집어야 한다.
+            let ink = |v: u8| if adobe { v } else { 255 - v };
             for i in 0..n {
-                let c = 255 - px[i * 4];
-                let m = 255 - px[i * 4 + 1];
-                let y = 255 - px[i * 4 + 2];
-                let k = 255 - px[i * 4 + 3];
+                let c = ink(px[i * 4]);
+                let m = ink(px[i * 4 + 1]);
+                let y = ink(px[i * 4 + 2]);
+                let k = ink(px[i * 4 + 3]);
                 out[i * 4] = ((255 - c) as u16 * (255 - k) as u16 / 255) as u8;
                 out[i * 4 + 1] = ((255 - m) as u16 * (255 - k) as u16 / 255) as u8;
                 out[i * 4 + 2] = ((255 - y) as u16 * (255 - k) as u16 / 255) as u8;
@@ -813,18 +849,37 @@ fn pixels_to_rgba(
     Ok(out)
 }
 
+/// JPEG 파일의 첫 두 바이트(SOI).
+const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
+/// PNG/TIFF/WEBP 한 장을 푸는 데 허용하는 메모리.
+const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 이보다 큰 이미지는 한 번에 한 장만 푼다.
+const BIG_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+static BIG_IMAGE_DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// PNG/TIFF/WEBP 등(JPEG 외) — image 크레이트로 디코딩 후 다운스케일.
 fn decode_other_image(
     path: &Path,
     orient: u16,
     max_edge: Option<u32>,
 ) -> Result<DecodedImage, DecodeError> {
-    let reader = image::ImageReader::open(path)?
+    let mut reader = image::ImageReader::open(path)?
         .with_guessed_format()
         .map_err(|e| DecodeError::Decode(e.to_string()))?;
+    // image 기본 한도(512MiB)는 1억 화소 16비트 TIFF(약 610MB)를 거절한다.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_BYTES);
+    reader.limits(limits);
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| DecodeError::Decode(e.to_string()))?;
+    let total = decoder.total_bytes();
+    if total > MAX_IMAGE_BYTES {
+        return Err(DecodeError::Decode(format!("image too large: {total} bytes")));
+    }
+    // 큰 이미지를 워커 여러 개가 동시에 풀면 메모리가 수 GB까지 치솟는다 — 한 번에 한 장만.
+    let _one_at_a_time =
+        (total > BIG_IMAGE_BYTES).then(|| BIG_IMAGE_DECODE.lock().unwrap_or_else(|e| e.into_inner()));
     let icc = decoder.icc_profile().ok().flatten();
     let img = DynamicImage::from_decoder(decoder).map_err(|e| DecodeError::Decode(e.to_string()))?;
     Ok(finish(img, icc, false, orient, max_edge))

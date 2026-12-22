@@ -212,7 +212,7 @@ pub fn orientation(path: &Path) -> u16 {
     // 3) 표준 컨테이너: kamadak.
     if let Ok(file) = std::fs::File::open(path) {
         let mut reader = std::io::BufReader::new(file);
-        if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
+        if let Some(exif) = parse_container(&mut reader) {
             if let Some(o) = from_exif(&exif) {
                 return o;
             }
@@ -239,7 +239,7 @@ fn scan_embedded_orientation(bytes: &[u8]) -> Option<u16> {
     while i + 3 < bytes.len() {
         if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
             let mut c = std::io::Cursor::new(&bytes[i..]);
-            if let Ok(exif) = exif::Reader::new().read_from_container(&mut c) {
+            if let Some(exif) = parse_container(&mut c) {
                 let v = exif
                     .get_field(Tag::Orientation, In::PRIMARY)
                     .and_then(|f| f.value.get_uint(0))
@@ -303,16 +303,26 @@ fn tiff_ifd0_orientation(buf: &[u8]) -> Option<u16> {
     None
 }
 
+/// 컨테이너의 EXIF를 읽는다. 항목 하나가 깨져 있어도(값 위치가 범위 밖 등) 나머지는 쓴다 —
+/// 그러지 않으면 멀쩡한 Orientation·촬영 정보까지 함께 사라진다.
+fn parse_container<R: std::io::BufRead + std::io::Seek>(reader: &mut R) -> Option<Exif> {
+    exif::Reader::new()
+        .continue_on_error(true)
+        .read_from_container(reader)
+        .or_else(|e| e.distill_partial_result(|_| {}))
+        .ok()
+}
+
 fn read_container(path: &Path) -> Option<ExifInfo> {
     let file = std::fs::File::open(path).ok()?;
     let mut reader = std::io::BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    let exif = parse_container(&mut reader)?;
     Some(build(&exif))
 }
 
 fn read_bytes(bytes: &[u8]) -> Option<ExifInfo> {
     let mut cursor = std::io::Cursor::new(bytes);
-    let exif = exif::Reader::new().read_from_container(&mut cursor).ok()?;
+    let exif = parse_container(&mut cursor)?;
     Some(build(&exif))
 }
 
@@ -378,7 +388,11 @@ fn patch_tiff_version(data: &mut [u8]) -> bool {
 }
 
 fn read_raw_exif(data: Vec<u8>) -> Option<ExifInfo> {
-    let exif = exif::Reader::new().read_raw(data).ok()?;
+    let exif = exif::Reader::new()
+        .continue_on_error(true)
+        .read_raw(data)
+        .or_else(|e| e.distill_partial_result(|_| {}))
+        .ok()?;
     Some(build(&exif))
 }
 
