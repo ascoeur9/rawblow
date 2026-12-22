@@ -1154,6 +1154,7 @@ impl RawBlowApp {
                             }
                             if settings_action_btn(ui, tr(lang, "캐시 삭제")).clicked() {
                                 let _ = cache::clear(&config::cache_dir());
+                                self.prefetched.clear(); // 지운 썸네일을 다시 만들어 둔다.
                                 self.cache_size = Some(cache::dir_size(&config::cache_dir()));
                                 self.toast_info(tr(lang, "썸네일 캐시를 삭제했습니다").into());
                             }

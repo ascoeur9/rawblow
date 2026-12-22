@@ -216,6 +216,7 @@ pub struct RawBlowApp {
     pending_thumb: std::collections::HashSet<usize>,
     pending_thumb_prio: std::collections::HashSet<usize>, // 우선 레인으로 승격된 썸네일
     pending_prefetch: std::collections::HashSet<usize>,   // 백그라운드 디스크 캐시 프리페치 중
+    prefetched: std::collections::HashSet<usize>, // 이번 목록에서 디스크 캐시까지 끝난 항목(다시 요청하지 않는다)
     failed_preview: std::collections::HashSet<usize>,
     failed_thumb: std::collections::HashSet<usize>,
     /// ORIG를 요청했으나 원본 해상도를 못 구해 프리뷰만 받은 항목(#109). 재요청 루프 방지.
@@ -257,6 +258,8 @@ pub struct RawBlowApp {
     os_color: rawblow_core::color::OsColor,
     /// Windows 모니터 프로파일 파일 이름. 없으면 빈 문자열.
     monitor_name: String,
+    /// 윈도우 모니터 조사를 마지막으로 한 때와 그때의 조건(`color_probe_due`).
+    color_probe: Option<(ColorProbeKey, Instant)>,
     /// 광색역이 켜진 채 sRGB로 떨어진 상태를 한 번만 로그한다.
     color_fallback_logged: bool,
 
@@ -409,6 +412,21 @@ struct FolderScan {
     sidecar_error: Option<String>,
 }
 
+/// 이 값이 달라지면 모니터를 다시 조사한다: 앱 언어(내장 화면 이름)와 창 위치·크기.
+type ColorProbeKey = (Lang, Option<Rect>);
+
+/// 윈도우에서 모니터를 다시 조사할 때인지. 조사는 디스플레이 목록과 ICC 파일을 읽어 매 프레임 하면
+/// 스크롤이 끊긴다. `last`는 마지막 조사의 조건과 그 뒤 지난 시간.
+fn color_probe_due(last: Option<(ColorProbeKey, Duration)>, now: ColorProbeKey) -> bool {
+    match last {
+        None => true,
+        Some((key, _)) if key.0 != now.0 => true,
+        // 창을 끄는 동안에는 위치가 매 프레임 바뀐다.
+        Some((key, age)) if key.1 != now.1 => age >= Duration::from_millis(100),
+        Some((_, age)) => age >= Duration::from_secs(1),
+    }
+}
+
 fn initial_os_color() -> rawblow_core::color::OsColor {
     #[cfg(target_os = "macos")]
     {
@@ -506,6 +524,7 @@ impl RawBlowApp {
             pending_thumb: std::collections::HashSet::new(),
             pending_thumb_prio: std::collections::HashSet::new(),
             pending_prefetch: std::collections::HashSet::new(),
+            prefetched: std::collections::HashSet::new(),
             failed_preview: std::collections::HashSet::new(),
             failed_thumb: std::collections::HashSet::new(),
             orig_fallback: std::collections::HashSet::new(),
@@ -527,6 +546,7 @@ impl RawBlowApp {
             color_tag: None,
             os_color: initial_os_color(),
             monitor_name: String::new(),
+            color_probe: None,
             color_fallback_logged: false,
             sidecar_dirty: false,
             sidecar_unread: false,
@@ -604,10 +624,12 @@ impl RawBlowApp {
 
     /// 설정 화면·정렬 변경이 쓰는 즉시 저장. 테스트에서는 사용자 config.json을 건드리지 않는다.
     /// 설정과 OS 상태를 표시 색으로 접어 워커에 넣는다. 태그가 바뀌면 텍스처를 버리고 다시 디코드한다.
-    fn apply_display_color(&mut self, frame: &eframe::Frame) {
-        let (os, name) = crate::display_color::probe(frame, self.cfg.wide_gamut, self.lang);
-        self.os_color = os;
-        self.monitor_name = name;
+    fn apply_display_color(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.should_probe_display(ctx) {
+            let (os, name) = crate::display_color::probe(frame, self.cfg.wide_gamut, self.lang);
+            self.os_color = os;
+            self.monitor_name = name;
+        }
         let out = rawblow_core::color::effective_output(self.cfg.wide_gamut, &self.os_color);
         let fallback = self.cfg.wide_gamut && matches!(out, rawblow_core::color::OutputColor::Srgb);
         if fallback && !self.color_fallback_logged {
@@ -626,14 +648,49 @@ impl RawBlowApp {
         if first {
             return;
         }
+        self.restart_decodes();
+    }
+
+    /// 맥은 레이어 색공간을 계속 걸어 둬야 해서 매 프레임 조사한다. 윈도우는 광색역을 켰을 때만,
+    /// 조건이 바뀌었거나 1초가 지났을 때 조사한다(꺼져 있으면 결과를 쓰는 곳이 없다).
+    fn should_probe_display(&mut self, ctx: &egui::Context) -> bool {
+        if !cfg!(target_os = "windows") {
+            return true;
+        }
+        if !self.cfg.wide_gamut {
+            self.color_probe = None;
+            return false;
+        }
+        let now: ColorProbeKey = (self.lang, ctx.input(|i| i.viewport().outer_rect));
+        let last = self.color_probe.map(|(key, at)| (key, at.elapsed()));
+        let due = color_probe_due(last, now);
+        if due {
+            self.color_probe = Some((now, Instant::now()));
+        } else if last.is_some_and(|(key, _)| key.1 != now.1) {
+            ctx.request_repaint_after(Duration::from_millis(100)); // 창을 놓은 자리로 한 번 더.
+        }
+        due
+    }
+
+    /// 목록은 그대로 두고 화면 이미지만 다시 디코드한다. 세대를 올려 옛 색으로 만든 결과를 버리되,
+    /// 같은 목록에서 돌고 있는 AI 컬링과 일괄 분류 매칭은 새 세대로 이어 간다.
+    fn restart_decodes(&mut self) {
+        let before = self.generation;
         self.cache.retire_all();
         self.thumbs.retire_all();
         self.generation = self.generation.wrapping_add(1);
         self.worker.set_generation(self.generation);
+        if let Some(job) = self.ai_cull.as_mut().filter(|j| j.generation == before) {
+            job.generation = self.generation;
+        }
+        if self.bulk_hits_gen == before {
+            self.bulk_hits_gen = self.generation;
+        }
         self.pending_preview.clear();
         self.pending_thumb.clear();
         self.pending_thumb_prio.clear();
         self.pending_prefetch.clear();
+        self.prefetched.clear();
         self.histo.clear();
         self.look_src.clear();
     }
@@ -733,6 +790,7 @@ impl RawBlowApp {
             pending_thumb: std::collections::HashSet::new(),
             pending_thumb_prio: std::collections::HashSet::new(),
             pending_prefetch: std::collections::HashSet::new(),
+            prefetched: std::collections::HashSet::new(),
             failed_preview: std::collections::HashSet::new(),
             failed_thumb: std::collections::HashSet::new(),
             orig_fallback: std::collections::HashSet::new(),
@@ -754,6 +812,7 @@ impl RawBlowApp {
             color_tag: None,
             os_color: initial_os_color(),
             monitor_name: String::new(),
+            color_probe: None,
             color_fallback_logged: false,
             sidecar_dirty: false,
             sidecar_unread: false,
@@ -865,6 +924,7 @@ impl RawBlowApp {
         self.pending_thumb.clear();
         self.pending_thumb_prio.clear();
         self.pending_prefetch.clear();
+        self.prefetched.clear();
         self.failed_preview.clear();
         self.failed_thumb.clear();
         self.orig_fallback.clear();
@@ -1118,6 +1178,7 @@ impl RawBlowApp {
         self.pending_thumb.clear();
         self.pending_thumb_prio.clear();
         self.pending_prefetch.clear();
+        self.prefetched.clear();
         self.failed_preview.clear();
         self.failed_thumb.clear();
         self.orig_fallback.clear();
@@ -1848,7 +1909,7 @@ impl eframe::App for RawBlowApp {
         let now = Instant::now();
         self.frame_ms = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
         self.last_frame = now;
-        self.apply_display_color(frame);
+        self.apply_display_color(ctx, frame);
         self.guard_close_during_job(ctx);
 
         // [개발 전용] 벤치 모드: env RB_BENCH 설정 시 그리드를 자동 스크롤하며 썸네일 채움을 기록.
