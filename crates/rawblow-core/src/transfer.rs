@@ -548,10 +548,20 @@ pub(crate) fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// 바로 써서, 잘린 사본이 남고 다시 실행하면 온전한 사본이 `_001`이 됐다.
 /// `durable`이면 디스크에 닿은 것까지 확인한다. 원본을 지우는 이동에서만 쓴다(복사는 원본이 남는다).
 fn copy_via_temp(src: &Path, dst: &Path, durable: bool) -> std::io::Result<()> {
+    copy_via_temp_with(src, dst, durable, |src, tmp| std::fs::copy(src, tmp))
+}
+
+/// [`copy_via_temp`] 본체. 바이트를 옮기는 부분만 받아, 복사 도중과 실패를 테스트한다.
+fn copy_via_temp_with(
+    src: &Path,
+    dst: &Path,
+    durable: bool,
+    copy_bytes: impl FnOnce(&Path, &Path) -> std::io::Result<u64>,
+) -> std::io::Result<()> {
     ensure_absent(dst)?;
     let tmp = part_path_for(dst);
     let copy = || -> std::io::Result<()> {
-        std::fs::copy(src, &tmp)?;
+        copy_bytes(src, &tmp)?;
         let (want, got) = (std::fs::metadata(src)?.len(), std::fs::metadata(&tmp)?.len());
         if want != got {
             return Err(std::io::Error::other(format!("size mismatch after copy: {got} of {want} bytes")));
@@ -792,7 +802,39 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
     }
 
-    /// 최종 이름에 바로 쓰지 않는다: 복사가 끝나면 임시 파일이 남지 않고, 읽기 전용 원본도 옮겨진다.
+    /// 복사하는 동안 최종 이름은 비어 있다. 도중에 실패하거나 크기가 모자라면 아무것도 남기지 않고
+    /// 원본을 지키며, 다 쓴 뒤에만 최종 이름이 생긴다.
+    #[test]
+    fn final_name_appears_only_after_a_complete_copy() {
+        let names = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+        };
+        // (쓴 내용, 복사 함수의 결과, 끝까지 성공해야 하는지)
+        let cases: [(&[u8], std::io::Result<u64>, bool); 3] = [
+            (b"payload", Ok(7), true),
+            (b"pay", Ok(3), false),
+            (b"pay", Err(std::io::ErrorKind::StorageFull.into()), false),
+        ];
+        for (written, result, ok) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let (src, out) = (tmp.path().join("a.jpg"), tmp.path().join("out"));
+            std::fs::write(&src, b"payload").unwrap();
+            std::fs::create_dir(&out).unwrap();
+            let dst = out.join("a.jpg");
+            let got = copy_via_temp_with(&src, &dst, true, |_, part| {
+                std::fs::write(part, written).unwrap();
+                assert!(!dst.exists(), "쓰는 동안 최종 이름은 비어 있다");
+                assert_eq!(names(&out).len(), 1);
+                result
+            });
+            assert_eq!(got.is_ok(), ok, "{got:?}");
+            let want: &[&str] = if ok { &["a.jpg"] } else { &[] };
+            assert_eq!(names(&out), want);
+            assert_eq!(std::fs::read(&src).unwrap(), b"payload");
+        }
+    }
+
+    /// 복사가 끝나면 임시 파일이 남지 않고, 읽기 전용 원본도 옮겨진다(복사는 원본을 남긴다).
     #[test]
     fn copy_leaves_only_the_final_name() {
         type Op = fn(&Path, &Path) -> std::io::Result<()>;
@@ -810,6 +852,7 @@ mod tests {
             let names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
             assert_eq!(names, ["a.jpg"], "{name}");
             assert_eq!(std::fs::read(out.join("a.jpg")).unwrap(), b"payload", "{name}");
+            assert_eq!(src.exists(), name == "copy_file", "{name}: 원본");
         }
     }
 
