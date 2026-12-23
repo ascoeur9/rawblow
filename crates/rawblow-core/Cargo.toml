@@ -19,7 +19,9 @@ imagepipe = { version = "0.5", optional = true }
 # AI 미적 점수(#50, 선택). ONNX Runtime. download-binaries로 플랫폼별 prebuilt 자동 다운로드.
 # GPU 가속은 OS별 분기(아래 target 의존성): macOS=CoreML(`none` prebuilt에 포함),
 # Windows=WebGPU(`wgpu` prebuilt). Linux는 CPU. EP 등록 실패는 비치명적 → CPU 폴백.
-ort = { version = "=2.0.0-rc.12", features = ["download-binaries"], optional = true }
+# 기본 기능에서 `tls-native`만 뺀 목록이다. 리눅스에서는 그게 시스템 OpenSSL(libssl-dev)을 요구해
+# 새로 설치한 우분투에서 빌드가 안 된다(#144). TLS는 아래 OS별 항목이 정한다.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "copy-dylibs", "api-24"], optional = true }
 heif-oxide = "0.1"
 
 # GPU EP는 OS별 분기. 같은 optional `ort`에 feature를 합집합으로 더한다(ai 피처가 dep:ort를 켤 때 함께 활성).
@@ -30,6 +32,11 @@ ort = { version = "=2.0.0-rc.12", features = ["coreml"], optional = true }
 # Windows: WebGPU(D3D12/Vulkan — 모든 GPU). `webgpu`는 `wgpu` prebuilt 변형을 받는다.
 [target.'cfg(target_os = "windows")'.dependencies]
 ort = { version = "=2.0.0-rc.12", features = ["webgpu"], optional = true }
+
+# Linux: prebuilt를 내려받을 때 OpenSSL 대신 rustls를 쓴다(#144). macOS·Windows는 위 항목이 기본 기능을
+# 다시 켜므로 OS에 들어 있는 TLS를 그대로 쓴다.
+[target.'cfg(target_os = "linux")'.dependencies]
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["tls-rustls"], optional = true }
 
 [features]
 default = ["color", "fullraw"]
