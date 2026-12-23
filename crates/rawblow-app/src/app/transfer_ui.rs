@@ -682,6 +682,11 @@ impl RawBlowApp {
             self.transfer = None;
             return;
         }
+        if do_start && st.action == Action::Move && !self.ready_to_move(true) {
+            // 창을 열어 둔다 — 바뀐 목록을 다시 보거나 복사로 바꿀 수 있게.
+            st.confirm_move = false;
+            do_start = false;
+        }
         if do_start {
             self.start_transfer(&st);
         } else {
@@ -1362,6 +1367,10 @@ impl RawBlowApp {
         if do_cancel {
             self.organize = None;
             return;
+        }
+        if do_start && st.action == Action::Move && !self.ready_to_move(false) {
+            st.confirm_move = false;
+            do_start = false;
         }
         if do_start {
             self.start_organize(&st);

@@ -1785,8 +1785,10 @@ impl RawBlowApp {
             // 되돌리기 이력은 기록을 못 읽은 상태(전부 미선택)를 담고 있어, 되돌리면 방금 살린 분류가 지워진다.
             self.undo_stack.clear();
             self.redo_stack.clear();
+            self.toast_info(tr(self.lang, "기존 셀렉을 다시 불러왔습니다").into());
         }
         self.sidecar_unread = false;
+        self.save_fail_count = 0; // 미루던 동안의 재시도는 빼고 센다 — 다음 실패가 첫 저장 실패로 알려지게.
         self.sidecar_retry_rx = None;
     }
 
@@ -1801,7 +1803,6 @@ impl RawBlowApp {
             match rx.try_recv() {
                 Ok(Ok(session)) => {
                     self.merge_late_session(session, &folder);
-                    self.toast_info(tr(self.lang, "기존 셀렉을 다시 불러왔습니다").into());
                     ctx.request_repaint();
                     return;
                 }
@@ -1818,6 +1819,29 @@ impl RawBlowApp {
         }
         let wait = if self.sidecar_retry_rx.is_some() { Duration::from_millis(200) } else { EVERY };
         ctx.request_repaint_after(wait);
+    }
+
+    /// 이동을 시작해도 되는지. 분류 기록을 못 읽은 채 옮기면 파일 자리가 바뀌어, 나중에 기록이 읽혀도
+    /// 짝을 찾지 못하고 덮어쓴다. 그래서 한 번 더 읽어 보고, 그래도 못 읽으면 알리고 막는다(복사는 무관).
+    /// `by_marks`(라벨·별점·태그로 대상을 고르는 전송)면 기록이 되살아났을 때도 false — 옮길 사진이
+    /// 사용자가 본 목록과 달라졌을 수 있다.
+    fn ready_to_move(&mut self, by_marks: bool) -> bool {
+        let Some(folder) = self.folder.clone().filter(|_| self.sidecar_unread) else { return true };
+        match sidecar::try_load(&folder) {
+            Ok(session) => {
+                let restored = session.is_some();
+                self.merge_late_session(session, &folder);
+                if restored && by_marks {
+                    self.toast_notice(tr(self.lang, "기존 셀렉을 다시 불러왔습니다. 옮길 목록이 바뀌었을 수 있으니 확인한 뒤 다시 시작하세요.").into());
+                    return false;
+                }
+                true
+            }
+            Err(e) => {
+                self.toast_error(trf(self.lang, "셀렉 읽기 실패: {} — 기존 셀렉이 사라질 수 있어 이동을 시작하지 않았습니다. 복사는 할 수 있습니다.", &[&e.to_string()]));
+                false
+            }
+        }
     }
 
     /// 이동으로 자리를 옮긴 파일을 목록에 반영한다. 지금 폴더 안으로 옮긴 것만 — 라벨·별점·태그가
@@ -1870,6 +1894,11 @@ impl RawBlowApp {
                     self.save_fail_count += 1;
                     self.last_save = Instant::now();
                     ctx.request_repaint_after(sidecar_retry_interval(self.save_fail_count));
+                    // 기존 기록을 못 읽어 미룬 것은 저장 실패가 아니다. 폴더를 열 때 알렸고 상태바는
+                    // '읽기 실패'다. 여기서 쓰기 권한·용량을 탓하면 엉뚱한 곳을 보게 한다.
+                    if self.sidecar_unread {
+                        return;
+                    }
                     // 토스트는 첫 실패에만: Error 토스트는 수동 닫기라 재시도마다 다시 띄우면
                     // 닫아도 계속 되살아난다. 이후엔 상태바 '저장 실패'(hover=원인)가 담당.
                     if self.save_fail_count == 1 {

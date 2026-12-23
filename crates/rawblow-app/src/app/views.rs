@@ -1045,6 +1045,8 @@ impl RawBlowApp {
                 // "saving…"으로 보이면 거짓 안심이다. 원인(원본 오류 문자열)과 대상 폴더는 hover로(상태바 폭 유지).
                 let (dot, txt) = if self.save_error.is_some() {
                     (theme::REJECT, tr(self.lang, "저장 실패"))
+                } else if self.sidecar_unread {
+                    (theme::REJECT, tr(self.lang, "읽기 실패")) // 기존 셀렉이 화면에 없는데 "saved"면 거짓 안심이다.
                 } else if self.sidecar_dirty {
                     (theme::HOLD, "saving…")
                 } else {
@@ -1053,6 +1055,10 @@ impl RawBlowApp {
                 let save_tip = self.save_error.as_ref().map(|err| {
                     let dir = self.folder.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                     format!("{dir}\n{err}")
+                });
+                let save_tip = save_tip.or_else(|| {
+                    self.sidecar_unread
+                        .then(|| tr(self.lang, "기존 셀렉을 읽지 못했습니다. 덮어쓰지 않도록 저장을 미루고 있습니다.").to_string())
                 });
                 let sep = || (egui::RichText::new("·").font(mono(10.5)).color(theme::INK4), None);
                 let mut right: Vec<(egui::RichText, Option<String>)> = vec![
@@ -3134,6 +3140,12 @@ mod tests {
                 assert!(first.left() >= 12.0 - 0.5, "왼쪽 첫 줄은 그대로");
                 assert!(stats.width() <= full_w + 0.5);
             }
+            // 기존 셀렉을 못 읽은 폴더는 「saved」로 보이지 않는다.
+            let mut app = hud_app(3);
+            app.lang = lang;
+            app.sidecar_unread = true;
+            let texts = frame(&ctx, &mut app, vec![], |app, ctx| app.ui_status_bar(ctx));
+            assert!(texts.iter().any(|(t, _)| t == tr(lang, "읽기 실패")) && !texts.iter().any(|(t, _)| t == "saved"));
             // 흔한 경우(장수 4자리, FIT · sRGB, saved, 보통 프레임 시간)에는 900pt에서도 통계를 자르지 않는다.
             let mut app = hud_app(1500);
             app.lang = lang;

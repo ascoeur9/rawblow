@@ -54,6 +54,10 @@ fn fmt_lookup(ko: &str) -> Option<(&'static str, &'static str)> {
             "Failed to read selections: {} — saving is paused until readable to avoid overwriting them",
             "セレクトの読み込みに失敗: {} — 上書きを防ぐため、再び読み込めるまで保存を保留します",
         ),
+        "셀렉 읽기 실패: {} — 기존 셀렉이 사라질 수 있어 이동을 시작하지 않았습니다. 복사는 할 수 있습니다." => (
+            "Failed to read selections: {} — move wasn't started to avoid losing saved selections. You can still copy.",
+            "セレクトの読み込みに失敗: {} — 既存のセレクトが失われる恐れがあるため、移動を開始しませんでした。コピーはできます。",
+        ),
         " · 미적 점수 계산 실패 {}장" => (" · aesthetic scoring failed: {}", " · 美的スコア算出失敗 {}枚"),
         "이 폴더 {}장" => ("{} in this folder", "このフォルダ {}枚"),
         "{}: 판정 근거 자세히" => ("{}: reason details", "{}: 判定根拠の詳細"),
@@ -189,6 +193,14 @@ pub fn detect_os_lang() -> Lang {
 fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
     Some(match ko {
         "기존 셀렉을 다시 불러왔습니다" => ("Saved selections restored", "既存のセレクトを再読み込みしました"),
+        "기존 셀렉을 다시 불러왔습니다. 옮길 목록이 바뀌었을 수 있으니 확인한 뒤 다시 시작하세요." => (
+            "Saved selections restored — the files to move may have changed. Check the list and start again.",
+            "既存のセレクトを再読み込みしました。移動対象が変わった可能性があるため、一覧を確認してからもう一度開始してください。",
+        ),
+        "기존 셀렉을 읽지 못했습니다. 덮어쓰지 않도록 저장을 미루고 있습니다." => (
+            "Couldn't read saved selections. Saving is paused to avoid overwriting them.",
+            "既存のセレクトを読み込めませんでした。上書きを防ぐため保存を保留しています。",
+        ),
         "작업이 아직 끝나지 않았습니다. 지금 닫으면 남은 파일은 처리하지 않고 원래 자리에 그대로 둡니다." => (
             "The operation isn't finished yet. If you close now, remaining files won't be processed and will stay where they are.",
             "処理がまだ終わっていません。今閉じると、残りのファイルは処理されず元の場所にそのまま残ります。",
@@ -684,6 +696,7 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
         "파일명 일부를 입력하세요" => ("Enter part of a filename", "ファイル名の一部を入力してください"),
         // #62 사이드카 저장 실패(상태바 3번째 상태 — saving…/saved는 영문 고정이라 표 제외)
         "저장 실패" => ("Save failed", "保存失敗"),
+        "읽기 실패" => ("Read failed", "読込失敗"),
         // #66 단축키 치트시트 오버레이 — 제목·부제·섹션·행 설명·키캡 낱말.
         // ("파일"·"점프"·"보류"·"제외"·"해제"·"별점"·"폴더 열기"·"전송"·"닫기"는 위에 이미 있어 재사용.)
         "단축키" => ("Keyboard Shortcuts", "ショートカット"),

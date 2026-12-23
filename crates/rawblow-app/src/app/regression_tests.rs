@@ -395,6 +395,84 @@ fn moved_files_keep_labels_when_the_path_is_spelled_differently() {
     assert_eq!(entries[0].label, Label::Pick);
 }
 
+/// 기록을 못 읽은 폴더에서는 이동을 시작하지 않는다 — 옮긴 뒤에는 옛 기록과 짝을 맞출 수 없어 덮어쓴다.
+/// 시작할 때 다시 읽히면 되살린다. 라벨로 고르는 전송은 목록이 달라졌으므로 한 번 멈춘다.
+#[test]
+fn moving_waits_until_the_marks_are_readable() {
+    let dir = TempDir::new("move_gate");
+    write_photos(&dir.0, 2);
+    let mut a = app(0);
+    open_items(&mut a, &dir.0);
+    assert!(a.ready_to_move(true) && a.ready_to_move(false), "읽은 폴더는 그대로");
+    a.items[1].entry.label = Label::Pick;
+    a.write_sidecar().unwrap();
+
+    // session.json 자리에 폴더가 있으면 어느 OS에서나 「있는데 못 읽음」이다.
+    let (file, aside) = (sidecar::sidecar_path(&dir.0), dir.0.join("aside.json"));
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    open_items(&mut a, &dir.0);
+    a.sidecar_unread = true;
+    for by_marks in [true, false] {
+        a.toast = None;
+        assert!(!a.ready_to_move(by_marks));
+        assert!(a.sidecar_unread && matches!(a.toast.as_ref().map(|t| t.kind), Some(ToastKind::Error)));
+    }
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    assert!(!a.ready_to_move(true), "옮길 목록이 바뀌었다");
+    assert_eq!(a.items[1].entry.label, Label::Pick);
+    assert!(a.ready_to_move(true));
+    open_items(&mut a, &dir.0);
+    a.sidecar_unread = true;
+    assert!(a.ready_to_move(false), "폴더 정리는 라벨과 무관하다");
+    assert_eq!(a.items[1].entry.label, Label::Pick);
+}
+
+/// 저장하다가 기록이 다시 읽혀도 알린다.
+#[test]
+fn restoring_marks_while_saving_is_announced() {
+    let dir = TempDir::new("restore_toast");
+    write_photos(&dir.0, 2);
+    let mut a = app(0);
+    open_items(&mut a, &dir.0);
+    a.items[1].entry.label = Label::Pick;
+    a.write_sidecar().unwrap();
+    open_items(&mut a, &dir.0);
+    a.sidecar_unread = true;
+    a.toast = None;
+    a.items[0].entry.stars = 5;
+    a.write_sidecar().unwrap();
+    assert_eq!(a.items[1].entry.label, Label::Pick);
+    assert!(a.toast.is_some());
+}
+
+/// 기록을 못 읽어 저장을 미루는 것은 저장 실패로 알리지 않는다. 기록이 읽힌 뒤의 저장 실패는 알린다.
+#[test]
+fn postponed_saves_are_not_reported_as_write_failures() {
+    let dir = TempDir::new("postponed");
+    write_photos(&dir.0, 1);
+    let mut a = app(0);
+    open_items(&mut a, &dir.0);
+    std::fs::create_dir_all(sidecar::sidecar_path(&dir.0)).unwrap(); // 있는데 못 읽고, 쓸 수도 없다
+    a.sidecar_unread = true;
+    a.toast = None;
+    let ctx = egui::Context::default();
+    let save = |a: &mut RawBlowApp| {
+        a.sidecar_dirty = true;
+        a.last_save = Instant::now() - Duration::from_secs(60);
+        a.save_sidecar_if_due(&ctx);
+    };
+    save(&mut a);
+    save(&mut a);
+    assert!(a.sidecar_dirty && a.save_error.is_none() && a.toast.is_none());
+
+    a.merge_late_session(None, &dir.0);
+    save(&mut a);
+    assert!(a.save_error.is_some() && matches!(a.toast.as_ref().map(|t| t.kind), Some(ToastKind::Error)));
+}
+
 // ── AI 컬링 ────────────────────────────────────────────────────
 
 fn run_cull(a: &mut RawBlowApp) {
