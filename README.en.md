@@ -140,7 +140,7 @@ cargo build --release -p rawblow-app   # binary: target/release/rawblow(.exe)
 cargo run   --release -p rawblow-app
 ```
 
-You need Rust 1.80 or later and a C linker (MSVC Build Tools / gcc / clang); Linux also needs the Vulkan runtime. Korean fonts are loaded from the OS fonts automatically.
+You need Rust 1.88 or later and a C linker (MSVC Build Tools / gcc / clang); Linux also needs the Vulkan runtime. Korean fonts are loaded from the OS fonts automatically.
 
 For a clean release build for distribution (standalone, with build paths and user names stripped), see [`BUILD.md`](BUILD.md).
 

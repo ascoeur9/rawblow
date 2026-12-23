@@ -140,7 +140,7 @@ cargo build --release -p rawblow-app   # 実行物: target/release/rawblow(.exe)
 cargo run   --release -p rawblow-app
 ```
 
-Rust 1.80 以降と C リンカ（MSVC Build Tools / gcc / clang）が必要で、Linux では Vulkan ランタイムも要ります。日本語フォントは OS のフォントから自動的に読み込まれます。
+Rust 1.88 以降と C リンカ（MSVC Build Tools / gcc / clang）が必要で、Linux では Vulkan ランタイムも要ります。日本語フォントは OS のフォントから自動的に読み込まれます。
 
 配布用のクリーンリリースビルド（単独実行 + ビルドパス・ユーザー名の除去）については [`BUILD.md`](BUILD.md) を参照してください。
 

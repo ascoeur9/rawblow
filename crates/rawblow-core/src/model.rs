@@ -244,6 +244,19 @@ impl Entry {
         }
     }
 
+    /// 옮긴 파일(원래 경로 → 새 경로)을 멤버·표시 대상에 반영한다. 라벨·별점·태그는 그대로라,
+    /// 이 항목을 사이드카에 저장하면 옮긴 자리에서도 분류를 찾는다. 바뀐 것이 있으면 true.
+    pub fn relocate(&mut self, moved: &std::collections::HashMap<PathBuf, PathBuf>) -> bool {
+        let mut changed = false;
+        for p in self.members.iter_mut().chain(std::iter::once(&mut self.display)) {
+            if let Some(new) = moved.get(p) {
+                *p = new.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 멤버 파일의 읽기 전용 비트를 읽어 `protected`를 채운다(#138). 비멤버 사이드카는 보지 않는다.
     pub fn refresh_protected(&mut self) {
         self.protected = self.members.iter().any(|p| is_readonly_file(p));

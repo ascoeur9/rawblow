@@ -28,6 +28,7 @@ impl RawBlowApp {
                 || self.failed_thumb.contains(&real)
                 || self.decode_dead(real)
                 || rawblow_core::heif::is_heic_path(display)
+                || self.prefetched.contains(&real)
                 || !self.pending_prefetch.insert(real)
             {
                 continue;
@@ -303,7 +304,9 @@ impl RawBlowApp {
             if res.prefetch {
                 if res.generation == self.generation {
                     self.pending_prefetch.remove(&res.id);
-                    if res.image.is_err() {
+                    if res.image.is_ok() {
+                        self.prefetched.insert(res.id);
+                    } else {
                         self.failed_thumb.insert(res.id);
                         let n = self.decode_fails.entry(res.id).or_insert(0);
                         *n = n.saturating_add(1);

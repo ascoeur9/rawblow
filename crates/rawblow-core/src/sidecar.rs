@@ -45,15 +45,40 @@ pub fn sidecar_txt_path(folder: &Path) -> PathBuf {
     sidecar_dir(folder).join(SIDECAR_TXT)
 }
 
-/// 사이드카를 읽는다(없으면 None). 파손 시엔 손상본을 `.corrupt`로 치워 두고
-/// (다음 저장이 덮어써 증거가 사라지는 것 방지) 직전 백업(`.bak`)으로 복구를 시도한다 —
-/// 복구까지 실패하면 None. 파일이 아예 없을 때는 백업을 뒤지지 않는다(의도적 초기화 존중).
-/// `.bak`으로 읽으면 `session.json`에 다시 써서, 라벨을 안 바꾼 채 다시 열어도 분류가 남는다(#96).
+/// 사이드카를 읽는다. 없거나 못 읽으면 None — 둘을 구분해야 하면(저장으로 덮어써도 되는지)
+/// [`try_load`]를 쓴다.
 pub fn load(folder: &Path) -> Option<Session> {
-    let data = std::fs::read(sidecar_path(folder)).ok()?;
+    try_load(folder).ok().flatten()
+}
+
+/// 사이드카를 읽는다. 파일이 **없으면** `Ok(None)`, 있는데 못 읽으면(NAS 끊김·잠금·권한) `Err`.
+/// `Err`일 때 빈 목록을 저장하면 멀쩡한 기존 분류를 덮어쓰므로, 호출부는 다시 읽힐 때까지
+/// 저장하지 않아야 한다.
+///
+/// 파손 시엔 손상본을 `.corrupt`로 치워 두고(다음 저장이 덮어써 증거가 사라지는 것 방지)
+/// 직전 백업(`.bak`)으로 복구를 시도한다 — 복구까지 실패하면 `Ok(None)`. 파일이 아예 없을 때는
+/// 백업을 뒤지지 않는다(의도적 초기화 존중).
+/// `.bak`으로 읽으면 `session.json`에 다시 써서, 라벨을 안 바꾼 채 다시 열어도 분류가 남는다(#96).
+pub fn try_load(folder: &Path) -> std::io::Result<Option<Session>> {
+    match read_existing(folder)? {
+        Some(data) => Ok(parse_or_recover(folder, &data)),
+        None => Ok(None),
+    }
+}
+
+/// `session.json`의 내용. 없으면 `Ok(None)`, 있는데 못 읽으면 `Err`.
+fn read_existing(folder: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(sidecar_path(folder)) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_or_recover(folder: &Path, data: &[u8]) -> Option<Session> {
     // UTF-8이 아닌 내용도 파싱 실패와 똑같이 손상 처리(예전엔 '없음'으로 취급돼 .corrupt·복구 없이
     // 다음 저장이 손상본을 .bak 위에 복사했다).
-    if let Some(s) = parse(&data) {
+    if let Some(s) = parse(data) {
         return Some(s);
     }
     let dir = sidecar_dir(folder);
@@ -149,11 +174,12 @@ pub fn save(folder: &Path, entries: &[Entry]) -> std::io::Result<()> {
 /// 재귀 목록이면 전체를 다시 써서 묵은 키를 정리한다. 비재귀 목록이면 하위 폴더 기록(키에 '/')은
 /// 범위 밖이라 그대로 둔다 — 하위 폴더를 끄고 한 장만 분류해도 재귀 세션 기록이 지워지지 않게.
 /// 단 현재 항목이 읽어 가는 기록(병합 항목의 루트 멤버 등)은 이번 저장이 대신하므로 남기지 않는다
-/// (미선택으로 되돌린 것이 되살아나지 않게). 기존 파일을 못 읽으면 예전처럼 전체 재작성.
+/// (미선택으로 되돌린 것이 되살아나지 않게). 기존 파일이 깨져 있으면 전체 재작성하지만,
+/// 있는데 **읽지 못하면** 하위 폴더 기록을 확인할 수 없으므로 저장하지 않고 오류를 돌려준다.
 pub fn save_scoped(folder: &Path, entries: &[Entry], recursive: bool) -> std::io::Result<()> {
     let mut items = BTreeMap::new();
     if !recursive {
-        if let Some(old) = std::fs::read(sidecar_path(folder)).ok().and_then(|d| parse(&d)) {
+        if let Some(old) = read_existing(folder)?.and_then(|d| parse(&d)) {
             let idx = Index::new(&old);
             let claimed: BTreeSet<String> =
                 entries.iter().flat_map(|e| idx.keys_for(folder, e)).collect();
@@ -288,5 +314,23 @@ pub fn apply(session: &Session, entries: &mut [Entry], folder: &Path) {
         // 손편집/구포맷의 비정상 값 방어(표시 깨짐 방지).
         e.stars = recs.iter().map(|r| r.stars).find(|s| *s != 0).unwrap_or(0).min(5);
         e.tag = recs.iter().map(|r| r.tag).find(|t| *t != ColorTag::None).unwrap_or_default();
+    }
+}
+
+/// 늦게 읽힌 세션을 **비어 있는 칸에만** 채운다. 처음에 사이드카를 못 읽은 채 사용자가 분류를
+/// 시작한 경우, 그사이 새로 매긴 라벨·별점·태그는 그대로 두고 나머지를 저장본에서 되살린다.
+pub fn apply_missing(session: &Session, entries: &mut [Entry], folder: &Path) {
+    let mut saved = entries.to_vec();
+    apply(session, &mut saved, folder);
+    for (e, s) in entries.iter_mut().zip(saved) {
+        if e.label == Label::Unrated {
+            e.label = s.label;
+        }
+        if e.stars == 0 {
+            e.stars = s.stars;
+        }
+        if e.tag == ColorTag::None {
+            e.tag = s.tag;
+        }
     }
 }

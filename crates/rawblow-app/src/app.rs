@@ -43,6 +43,8 @@ mod culling;
 use culling::*;
 mod views;
 use transfer_ui::*;
+#[cfg(test)]
+mod regression_tests;
 
 const TOOLBAR_H: f32 = 40.0;
 const RAIL_W: f32 = 188.0;
@@ -193,7 +195,7 @@ pub struct RawBlowApp {
     sort_scan_gen: Option<u64>,
     sort_rx: Option<crossbeam_channel::Receiver<SortScanResult>>,
     /// 폴더 스캔 백그라운드(#116). generation이 안 맞으면 결과를 버린다.
-    scan_rx: Option<crossbeam_channel::Receiver<(u64, PathBuf, Vec<Item>)>>,
+    scan_rx: Option<crossbeam_channel::Receiver<FolderScan>>,
     scanning: bool,
 
     // 그리드 다중 선택(Ctrl/Shift+클릭) — 항목(real) 인덱스 집합 + 범위 선택 앵커(필터 인덱스).
@@ -203,6 +205,10 @@ pub struct RawBlowApp {
     grid_scroll_to: Option<usize>,
     // 마지막 프레임에 그리드에 보였던 행 범위(스크롤 필요 여부 판단용).
     grid_visible_rows: std::ops::Range<usize>,
+    /// 그리드 스크롤 위치(px). 예약된 줄이 지금 온전히 보이는지 판정할 때 쓴다.
+    grid_offset: f32,
+    /// 직전 프레임에 그리드를 그렸는지. 아니었다면 보던 사진 줄로 스크롤한다.
+    grid_shown: bool,
 
     // 컬링 되돌리기(#78): 라벨·별점·태그 변경 이력. Ctrl/⌘Z로 직전 편집을 취소, ⇧를 더해 재실행.
     // 폴더 전환 시 비우고, 재정렬(#56)은 같은 사진의 새 인덱스로 옮긴다. 새 편집이 생기면 redo_stack은 무효화.
@@ -216,6 +222,7 @@ pub struct RawBlowApp {
     pending_thumb: std::collections::HashSet<usize>,
     pending_thumb_prio: std::collections::HashSet<usize>, // 우선 레인으로 승격된 썸네일
     pending_prefetch: std::collections::HashSet<usize>,   // 백그라운드 디스크 캐시 프리페치 중
+    prefetched: std::collections::HashSet<usize>, // 이번 목록에서 디스크 캐시까지 끝난 항목(다시 요청하지 않는다)
     failed_preview: std::collections::HashSet<usize>,
     failed_thumb: std::collections::HashSet<usize>,
     /// ORIG를 요청했으나 원본 해상도를 못 구해 프리뷰만 받은 항목(#109). 재요청 루프 방지.
@@ -257,10 +264,17 @@ pub struct RawBlowApp {
     os_color: rawblow_core::color::OsColor,
     /// Windows 모니터 프로파일 파일 이름. 없으면 빈 문자열.
     monitor_name: String,
+    /// 윈도우 모니터 조사를 마지막으로 한 때와 그때의 조건(`color_probe_due`).
+    color_probe: Option<(ColorProbeKey, Instant)>,
     /// 광색역이 켜진 채 sRGB로 떨어진 상태를 한 번만 로그한다.
     color_fallback_logged: bool,
 
     sidecar_dirty: bool,
+    /// 폴더를 열 때 `session.json`이 있는데 못 읽었다(NAS 끊김·잠금). 다시 읽어 합치기 전에는
+    /// 저장하지 않는다 — 빈 목록으로 기존 분류를 덮어쓰지 않게.
+    sidecar_unread: bool,
+    /// `sidecar_unread`일 때 뒤에서 다시 읽는 중인 결과. 끊긴 네트워크 드라이브에서 화면이 멈추지 않게.
+    sidecar_retry_rx: Option<crossbeam_channel::Receiver<std::io::Result<Option<sidecar::Session>>>>,
     // 지금 items를 만든 스캔이 재귀였는지. 설정(cfg.recursive)은 재스캔 없이 바뀔 수 있어
     // 사이드카 저장 범위는 이 값으로 정한다(비재귀 목록이 하위 폴더 기록을 지우지 않게).
     scan_recursive: bool,
@@ -397,6 +411,28 @@ struct MapState {
     failed: bool,
 }
 
+/// 백그라운드 폴더 스캔 결과. `sidecar_error`는 분류 기록이 있는데 못 읽었을 때의 원인.
+struct FolderScan {
+    folder: PathBuf,
+    items: Vec<Item>,
+    sidecar_error: Option<String>,
+}
+
+/// 이 값이 달라지면 모니터를 다시 조사한다: 앱 언어(내장 화면 이름)와 창 위치·크기.
+type ColorProbeKey = (Lang, Option<Rect>);
+
+/// 윈도우에서 모니터를 다시 조사할 때인지. 조사는 디스플레이 목록과 ICC 파일을 읽어 매 프레임 하면
+/// 스크롤이 끊긴다. `last`는 마지막 조사의 조건과 그 뒤 지난 시간.
+fn color_probe_due(last: Option<(ColorProbeKey, Duration)>, now: ColorProbeKey) -> bool {
+    match last {
+        None => true,
+        Some((key, _)) if key.0 != now.0 => true,
+        // 창을 끄는 동안에는 위치가 매 프레임 바뀐다.
+        Some((key, age)) if key.1 != now.1 => age >= Duration::from_millis(100),
+        Some((_, age)) => age >= Duration::from_secs(1),
+    }
+}
+
 fn initial_os_color() -> rawblow_core::color::OsColor {
     #[cfg(target_os = "macos")]
     {
@@ -482,6 +518,8 @@ impl RawBlowApp {
             sel_anchor: None,
             grid_scroll_to: None,
             grid_visible_rows: 0..0,
+            grid_offset: 0.0,
+            grid_shown: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             folder: None,
@@ -494,6 +532,7 @@ impl RawBlowApp {
             pending_thumb: std::collections::HashSet::new(),
             pending_thumb_prio: std::collections::HashSet::new(),
             pending_prefetch: std::collections::HashSet::new(),
+            prefetched: std::collections::HashSet::new(),
             failed_preview: std::collections::HashSet::new(),
             failed_thumb: std::collections::HashSet::new(),
             orig_fallback: std::collections::HashSet::new(),
@@ -515,8 +554,11 @@ impl RawBlowApp {
             color_tag: None,
             os_color: initial_os_color(),
             monitor_name: String::new(),
+            color_probe: None,
             color_fallback_logged: false,
             sidecar_dirty: false,
+            sidecar_unread: false,
+            sidecar_retry_rx: None,
             scan_recursive: false,
             last_save: Instant::now(),
             save_error: None,
@@ -590,10 +632,12 @@ impl RawBlowApp {
 
     /// 설정 화면·정렬 변경이 쓰는 즉시 저장. 테스트에서는 사용자 config.json을 건드리지 않는다.
     /// 설정과 OS 상태를 표시 색으로 접어 워커에 넣는다. 태그가 바뀌면 텍스처를 버리고 다시 디코드한다.
-    fn apply_display_color(&mut self, frame: &eframe::Frame) {
-        let (os, name) = crate::display_color::probe(frame, self.cfg.wide_gamut, self.lang);
-        self.os_color = os;
-        self.monitor_name = name;
+    fn apply_display_color(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.should_probe_display(ctx) {
+            let (os, name) = crate::display_color::probe(frame, self.cfg.wide_gamut, self.lang);
+            self.os_color = os;
+            self.monitor_name = name;
+        }
         let out = rawblow_core::color::effective_output(self.cfg.wide_gamut, &self.os_color);
         let fallback = self.cfg.wide_gamut && matches!(out, rawblow_core::color::OutputColor::Srgb);
         if fallback && !self.color_fallback_logged {
@@ -612,14 +656,49 @@ impl RawBlowApp {
         if first {
             return;
         }
+        self.restart_decodes();
+    }
+
+    /// 맥은 레이어 색공간을 계속 걸어 둬야 해서 매 프레임 조사한다. 윈도우는 광색역을 켰을 때만,
+    /// 조건이 바뀌었거나 1초가 지났을 때 조사한다(꺼져 있으면 결과를 쓰는 곳이 없다).
+    fn should_probe_display(&mut self, ctx: &egui::Context) -> bool {
+        if !cfg!(target_os = "windows") {
+            return true;
+        }
+        if !self.cfg.wide_gamut {
+            self.color_probe = None;
+            return false;
+        }
+        let now: ColorProbeKey = (self.lang, ctx.input(|i| i.viewport().outer_rect));
+        let last = self.color_probe.map(|(key, at)| (key, at.elapsed()));
+        let due = color_probe_due(last, now);
+        if due {
+            self.color_probe = Some((now, Instant::now()));
+        } else if last.is_some_and(|(key, _)| key.1 != now.1) {
+            ctx.request_repaint_after(Duration::from_millis(100)); // 창을 놓은 자리로 한 번 더.
+        }
+        due
+    }
+
+    /// 목록은 그대로 두고 화면 이미지만 다시 디코드한다. 세대를 올려 옛 색으로 만든 결과를 버리되,
+    /// 같은 목록에서 돌고 있는 AI 컬링과 일괄 분류 매칭은 새 세대로 이어 간다.
+    fn restart_decodes(&mut self) {
+        let before = self.generation;
         self.cache.retire_all();
         self.thumbs.retire_all();
         self.generation = self.generation.wrapping_add(1);
         self.worker.set_generation(self.generation);
+        if let Some(job) = self.ai_cull.as_mut().filter(|j| j.generation == before) {
+            job.generation = self.generation;
+        }
+        if self.bulk_hits_gen == before {
+            self.bulk_hits_gen = self.generation;
+        }
         self.pending_preview.clear();
         self.pending_thumb.clear();
         self.pending_thumb_prio.clear();
         self.pending_prefetch.clear();
+        self.prefetched.clear();
         self.histo.clear();
         self.look_src.clear();
     }
@@ -707,6 +786,8 @@ impl RawBlowApp {
             sel_anchor: None,
             grid_scroll_to: None,
             grid_visible_rows: 0..0,
+            grid_offset: 0.0,
+            grid_shown: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             folder: None,
@@ -719,6 +800,7 @@ impl RawBlowApp {
             pending_thumb: std::collections::HashSet::new(),
             pending_thumb_prio: std::collections::HashSet::new(),
             pending_prefetch: std::collections::HashSet::new(),
+            prefetched: std::collections::HashSet::new(),
             failed_preview: std::collections::HashSet::new(),
             failed_thumb: std::collections::HashSet::new(),
             orig_fallback: std::collections::HashSet::new(),
@@ -740,8 +822,11 @@ impl RawBlowApp {
             color_tag: None,
             os_color: initial_os_color(),
             monitor_name: String::new(),
+            color_probe: None,
             color_fallback_logged: false,
             sidecar_dirty: false,
+            sidecar_unread: false,
+            sidecar_retry_rx: None,
             scan_recursive: false,
             last_save: Instant::now(),
             save_error: None,
@@ -822,9 +907,8 @@ impl RawBlowApp {
         // 원본이 사라지므로 여기서 버틸 수 없다 — 대신 아래에서 유실 가능성을 Error 토스트로 알린다.
         let mut flush_failed: Option<String> = None;
         if self.sidecar_dirty {
-            if let Some(cur) = &self.folder {
-                let entries: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
-                if sidecar::save_scoped(cur, &entries, self.scan_recursive).is_err() {
+            if let Some(cur) = self.folder.clone() {
+                if self.write_sidecar().is_err() {
                     // 안내용 옛 폴더명(마지막 경로 요소, lossy). 루트 등 file_name이 없으면 전체 경로.
                     flush_failed = Some(
                         cur.file_name()
@@ -835,6 +919,8 @@ impl RawBlowApp {
             }
             self.sidecar_dirty = false;
         }
+        self.sidecar_unread = false;
+        self.sidecar_retry_rx = None;
         // 컬링 캐시는 절대 경로+mtime+설정 서명으로 키잉되므로 폴더가 바뀌어도 안전(다른 파일은
         // 절대 적중 안 함). 비우지 않고 유지 → 이전에 컬링한 폴더로 돌아와 재컬링해도 즉시(세션·재시작 무관).
         self.generation += 1;
@@ -848,6 +934,7 @@ impl RawBlowApp {
         self.pending_thumb.clear();
         self.pending_thumb_prio.clear();
         self.pending_prefetch.clear();
+        self.prefetched.clear();
         self.failed_preview.clear();
         self.failed_thumb.clear();
         self.orig_fallback.clear();
@@ -867,7 +954,7 @@ impl RawBlowApp {
         self.zoom_for = None;
         self.keep_zoom = None;
         self.zoom_restore = false;
-        self.fit = true;
+        self.fit_to_window();
         self.pan = Vec2::ZERO;
         self.full_raw = false;
         // 저장 실패 상태는 폴더 단위(#62) — 새 폴더는 깨끗한 상태·기본 재시도 간격으로 시작.
@@ -879,7 +966,6 @@ impl RawBlowApp {
         self.index = 0;
         self.folder = Some(folder.clone());
         self.scanning = true;
-        let gen = self.generation;
         let recursive = self.cfg.recursive;
         self.scan_recursive = recursive;
         let sort = self.sort;
@@ -900,7 +986,11 @@ impl RawBlowApp {
                     cull_note: None,
                 })
                 .collect();
-            if let Some(session) = sidecar::load(&folder) {
+            let (session, sidecar_error) = match sidecar::try_load(&folder) {
+                Ok(session) => (session, None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            if let Some(session) = session {
                 let mut tmp: Vec<Entry> = items.iter().map(|i| i.entry.clone()).collect();
                 sidecar::apply(&session, &mut tmp, &folder);
                 for (it, e) in items.iter_mut().zip(tmp) {
@@ -909,7 +999,7 @@ impl RawBlowApp {
                     it.entry.tag = e.tag;
                 }
             }
-            let _ = tx.send((gen, folder, items));
+            let _ = tx.send(FolderScan { folder, items, sidecar_error });
         });
         self.toast_info(tr(self.lang, "폴더 스캔 중…").into());
         // 플러시 실패 안내는 위 로드 토스트 **뒤에** 설정한다(#62): 토스트 슬롯이 하나뿐이라
@@ -933,15 +1023,22 @@ impl RawBlowApp {
             None => return,
         };
         match rx.try_recv() {
-            Ok((gen, folder, items)) => {
+            Ok(scan) => {
                 self.scan_rx = None;
-                if gen != self.generation {
+                // 폴더를 다시 열면 채널째 바뀌므로 여기 오는 것은 지금 폴더의 결과다. 세대로 거르면
+                // 스캔 중에 표시 색이 바뀌었을 때(모니터 이동·광색역 토글) 결과를 버리고 멈춘다.
+                if self.folder.as_deref() != Some(scan.folder.as_path()) {
                     return;
                 }
-                self.items = items;
-                self.index = self.resume_index(&folder);
+                self.items = scan.items;
+                self.index = self.resume_index(&scan.folder);
                 self.scanning = false;
                 self.toast_info(trf(self.lang, "{} 항목 로드", &[&self.items.len().to_string()]));
+                if let Some(err) = scan.sidecar_error {
+                    self.sidecar_unread = true;
+                    self.last_save = Instant::now();
+                    self.toast_error(trf(self.lang, "셀렉 읽기 실패: {} — 기존 셀렉을 덮어쓰지 않도록 다시 읽힐 때까지 저장을 미룹니다", &[&err]));
+                }
                 ctx.request_repaint();
             }
             Err(crossbeam_channel::TryRecvError::Empty) => {
@@ -1091,6 +1188,7 @@ impl RawBlowApp {
         self.pending_thumb.clear();
         self.pending_thumb_prio.clear();
         self.pending_prefetch.clear();
+        self.prefetched.clear();
         self.failed_preview.clear();
         self.failed_thumb.clear();
         self.orig_fallback.clear();
@@ -1129,6 +1227,7 @@ impl RawBlowApp {
         self.index = cur_path
             .and_then(|p| f.iter().position(|&r| self.items[r].entry.display == p))
             .unwrap_or(0);
+        self.scroll_grid_to_current();
     }
 
     /// 지금 보고 있는 사진을 폴더별 재개 위치로 기록한다(#86).
@@ -1210,6 +1309,36 @@ impl RawBlowApp {
         self.one_to_one_pending = true;
     }
 
+    /// 창맞춤으로 돌아간다. 원본 크기를 기다리던 1:1 요청도 거둔다 — 남겨 두면 나중에 원본 크기가
+    /// 도착했을 때 화면이 혼자 확대된다.
+    fn fit_to_window(&mut self) {
+        self.fit = true;
+        self.one_to_one_pending = false;
+    }
+
+    /// 화면에 그리드가 보이는지. 그리드에서 전체화면을 켜면 `view`는 그리드 그대로지만
+    /// 화면에는 한 장만 보이므로, 키·휠·분류는 단일 보기처럼 동작해야 한다.
+    fn grid_active(&self) -> bool {
+        self.view == ViewMode::Grid && !self.fullscreen
+    }
+
+    /// 다음 그리드 프레임에 지금 사진이 있는 줄이 보이게 한다.
+    fn scroll_grid_to_current(&mut self) {
+        if self.view == ViewMode::Grid {
+            self.grid_scroll_to = Some(self.index / self.grid_cols.clamp(4, 12));
+        }
+    }
+
+    /// 키보드·점프로 다른 사진에 간 뒤: 그리드면 그 사진 하나만 고른 상태로 바꾸고 보이게 스크롤한다.
+    /// 옛 선택을 남기면 다음 분류가 화면 밖 사진에 적용된다.
+    fn settle_grid_cursor(&mut self) {
+        if self.grid_active() {
+            self.selected.clear();
+            self.sel_anchor = Some(self.index);
+            self.scroll_grid_to_current();
+        }
+    }
+
     /// 현재 필터를 통과하는 항목 인덱스(원본 items 기준).
     fn filtered(&self) -> Vec<usize> {
         self.items
@@ -1279,10 +1408,7 @@ impl RawBlowApp {
         self.sel_anchor = anchor.and_then(|r| f.iter().position(|&x| x == r));
         let vis: std::collections::HashSet<usize> = f.into_iter().collect();
         self.selected.retain(|r| vis.contains(r));
-        if self.view == ViewMode::Grid {
-            let cols = self.grid_cols.clamp(4, 12);
-            self.grid_scroll_to = Some(self.index / cols);
-        }
+        self.scroll_grid_to_current();
     }
 
     /// 지금 필터에 안 보이는 선택을 지운다(#102). 인덱스는 건드리지 않는다.
@@ -1297,7 +1423,7 @@ impl RawBlowApp {
     /// 그리드 다중 선택 중 **지금 필터에 보이는** 항목(#102). 일괄 분류로 필터에서 빠진 항목이
     /// 선택에 남아 있어도, 다음 일괄 분류가 안 보이는 사진을 건드리지 않게 한다.
     fn visible_selected(&self) -> Vec<usize> {
-        if self.view != ViewMode::Grid || self.selected.is_empty() {
+        if !self.grid_active() || self.selected.is_empty() {
             return Vec::new();
         }
         visible_subset(&self.selected, &self.filtered())
@@ -1397,12 +1523,7 @@ impl RawBlowApp {
             .unwrap_or_else(|| fallback.min(f.len() - 1));
         self.index = pos;
         self.keep_view_mode_on_move(); // 창맞춤이면 프리뷰로, 확대 중이면 ORIG 유지(#85)
-        if self.view == ViewMode::Grid {
-            self.selected.clear();
-            self.sel_anchor = Some(self.index);
-            let cols = self.grid_cols.clamp(4, 12);
-            self.grid_scroll_to = Some(self.index / cols);
-        }
+        self.settle_grid_cursor(); // 전체화면이면 그리드에서 고른 사진을 그대로 둔다.
     }
 
     /// 직전 컬링 편집을 되돌린다(#78, Ctrl/⌘Z). 값 복원 후 그 사진으로 뷰를 옮겨 바로 재평가할 수 있게 한다.
@@ -1595,7 +1716,7 @@ impl RawBlowApp {
 
     /// 그리드에서 ↑/↓ 한 번에 이동할 칸 수(= 열 수). 단일뷰는 1.
     fn row_step(&self) -> i64 {
-        if self.view == ViewMode::Grid {
+        if self.grid_active() {
             self.grid_cols.clamp(4, 12) as i64
         } else {
             1
@@ -1606,12 +1727,7 @@ impl RawBlowApp {
     /// 보이도록 스크롤을 예약한다.
     fn nav(&mut self, delta: i64) {
         self.advance(delta);
-        if self.view == ViewMode::Grid {
-            self.selected.clear();
-            self.sel_anchor = Some(self.index);
-            let cols = self.grid_cols.clamp(4, 12);
-            self.grid_scroll_to = Some(self.index / cols);
-        }
+        self.settle_grid_cursor();
     }
 
     /// 썸네일 캐시 자동 상한 정리를 백그라운드 스레드로 예약한다(#22). UI를 멈추지 않으며,
@@ -1635,36 +1751,159 @@ impl RawBlowApp {
         }
     }
 
-    fn save_sidecar_if_due(&mut self) {
-        if self.sidecar_dirty && self.last_save.elapsed() > sidecar_retry_interval(self.save_fail_count) {
-            if let Some(folder) = &self.folder {
-                let entries: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
-                match sidecar::save_scoped(folder, &entries, self.scan_recursive) {
-                    Ok(()) => {
-                        self.sidecar_dirty = false;
-                        self.last_save = Instant::now();
-                        self.save_error = None;
-                        self.save_fail_count = 0;
+    /// 지금 폴더에 분류를 저장한다. 폴더를 열 때 기존 기록을 못 읽었으면 먼저 다시 읽어 합치고,
+    /// 아직도 못 읽으면 저장하지 않고 그 오류를 돌려준다.
+    fn write_sidecar(&mut self) -> std::io::Result<()> {
+        let Some(folder) = self.folder.clone() else { return Ok(()) };
+        if self.sidecar_unread {
+            let session = sidecar::try_load(&folder)?;
+            self.merge_late_session(session, &folder);
+        }
+        let entries: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
+        sidecar::save_scoped(&folder, &entries, self.scan_recursive)
+    }
+
+    /// 늦게 읽힌 분류 기록으로, 그사이 사용자가 매기지 않은 칸만 채운다.
+    fn merge_late_session(&mut self, session: Option<sidecar::Session>, folder: &Path) {
+        if let Some(session) = session {
+            let mut merged: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
+            sidecar::apply_missing(&session, &mut merged, folder);
+            let keep = self.filter_keep();
+            for (it, e) in self.items.iter_mut().zip(merged) {
+                it.entry.label = e.label;
+                it.entry.stars = e.stars;
+                it.entry.tag = e.tag;
+            }
+            if self.any_filter_active() {
+                self.relocate_after_filter(keep);
+            }
+            // 되돌리기 이력은 기록을 못 읽은 상태(전부 미선택)를 담고 있어, 되돌리면 방금 살린 분류가 지워진다.
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.toast_info(tr(self.lang, "기존 셀렉을 다시 불러왔습니다").into());
+        }
+        self.sidecar_unread = false;
+        self.save_fail_count = 0; // 미루던 동안의 재시도는 빼고 센다 — 다음 실패가 첫 저장 실패로 알려지게.
+        self.sidecar_retry_rx = None;
+    }
+
+    /// 못 읽었던 분류 기록을 일정 간격으로 다시 읽어 본다. 저장할 것이 있으면 저장 쪽이 대신한다.
+    fn retry_unread_sidecar(&mut self, ctx: &egui::Context) {
+        const EVERY: Duration = Duration::from_secs(5);
+        if !self.sidecar_unread {
+            return;
+        }
+        let Some(folder) = self.folder.clone() else { return };
+        if let Some(rx) = &self.sidecar_retry_rx {
+            match rx.try_recv() {
+                Ok(Ok(session)) => {
+                    self.merge_late_session(session, &folder);
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Ok(Err(_)) | Err(crossbeam_channel::TryRecvError::Disconnected) => self.sidecar_retry_rx = None,
+            }
+        } else if !self.sidecar_dirty && self.last_save.elapsed() >= EVERY {
+            self.last_save = Instant::now();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            self.sidecar_retry_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(sidecar::try_load(&folder));
+            });
+        }
+        let wait = if self.sidecar_retry_rx.is_some() { Duration::from_millis(200) } else { EVERY };
+        ctx.request_repaint_after(wait);
+    }
+
+    /// 이동을 시작해도 되는지. 분류 기록을 못 읽은 채 옮기면 파일 자리가 바뀌어, 나중에 기록이 읽혀도
+    /// 짝을 찾지 못하고 덮어쓴다. 그래서 한 번 더 읽어 보고, 그래도 못 읽으면 알리고 막는다(복사는 무관).
+    /// `by_marks`(라벨·별점·태그로 대상을 고르는 전송)면 기록이 되살아났을 때도 false — 옮길 사진이
+    /// 사용자가 본 목록과 달라졌을 수 있다.
+    fn ready_to_move(&mut self, by_marks: bool) -> bool {
+        let Some(folder) = self.folder.clone().filter(|_| self.sidecar_unread) else { return true };
+        match sidecar::try_load(&folder) {
+            Ok(session) => {
+                let restored = session.is_some();
+                self.merge_late_session(session, &folder);
+                if restored && by_marks {
+                    self.toast_notice(tr(self.lang, "기존 셀렉을 다시 불러왔습니다. 옮길 목록이 바뀌었을 수 있으니 확인한 뒤 다시 시작하세요.").into());
+                    return false;
+                }
+                true
+            }
+            Err(e) => {
+                self.toast_error(trf(self.lang, "셀렉 읽기 실패: {} — 기존 셀렉이 사라질 수 있어 이동을 시작하지 않았습니다. 복사는 할 수 있습니다.", &[&e.to_string()]));
+                false
+            }
+        }
+    }
+
+    /// 이동으로 자리를 옮긴 파일을 목록에 반영한다. 지금 폴더 안으로 옮긴 것만 — 라벨·별점·태그가
+    /// 새 자리로 저장돼 다시 열어도 남는다. 밖으로 나간 파일은 이 폴더의 기록이 아니다.
+    fn follow_moved(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let Some(folder) = &self.folder else { return };
+        // 대상 폴더의 표기를 연 폴더에 맞춘다(대소문자만 다르게 입력한 경로). 한 폴더에 많이 옮기므로
+        // 폴더마다 한 번만 확인한다.
+        let mut dirs: std::collections::HashMap<&Path, Option<PathBuf>> = Default::default();
+        let mut inside: std::collections::HashMap<PathBuf, PathBuf> = Default::default();
+        for (src, dst) in moved {
+            let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else { continue };
+            if let Some(dir) = dirs.entry(dir).or_insert_with(|| config::path_in_folder(dir, folder)) {
+                inside.insert(src.clone(), dir.join(name));
+            }
+        }
+        if inside.is_empty() {
+            return;
+        }
+        for it in &mut self.items {
+            if it.entry.relocate(&inside) {
+                self.sidecar_dirty = true;
+            }
+        }
+    }
+
+    fn save_sidecar_if_due(&mut self, ctx: &egui::Context) {
+        if !self.sidecar_dirty {
+            return;
+        }
+        let wait = sidecar_retry_interval(self.save_fail_count).saturating_sub(self.last_save.elapsed());
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait); // 입력이 없어도 제때 저장되게.
+            return;
+        }
+        if self.folder.is_some() {
+            match self.write_sidecar() {
+                Ok(()) => {
+                    self.sidecar_dirty = false;
+                    self.last_save = Instant::now();
+                    self.save_error = None;
+                    self.save_fail_count = 0;
+                }
+                Err(e) => {
+                    // dirty를 **유지**해 위 간격으로 계속 재시도한다(#62). 예전엔 결과를
+                    // 버리고 dirty를 내려, 상태바가 "saved"인 채 읽기 전용 폴더·용량 부족에서
+                    // 세션 전체가 무음 유실됐다. last_save 갱신은 재시도 스로틀용(매 프레임
+                    // 실패 I/O 반복 방지 — 다음 시도는 sidecar_retry_interval 뒤).
+                    let msg = e.to_string();
+                    self.save_fail_count += 1;
+                    self.last_save = Instant::now();
+                    ctx.request_repaint_after(sidecar_retry_interval(self.save_fail_count));
+                    // 기존 기록을 못 읽어 미룬 것은 저장 실패가 아니다. 폴더를 열 때 알렸고 상태바는
+                    // '읽기 실패'다. 여기서 쓰기 권한·용량을 탓하면 엉뚱한 곳을 보게 한다.
+                    if self.sidecar_unread {
+                        return;
                     }
-                    Err(e) => {
-                        // dirty를 **유지**해 위 간격으로 계속 재시도한다(#62). 예전엔 결과를
-                        // 버리고 dirty를 내려, 상태바가 "saved"인 채 읽기 전용 폴더·용량 부족에서
-                        // 세션 전체가 무음 유실됐다. last_save 갱신은 재시도 스로틀용(매 프레임
-                        // 실패 I/O 반복 방지 — 다음 시도는 sidecar_retry_interval 뒤).
-                        let msg = e.to_string();
-                        self.save_fail_count += 1;
-                        self.last_save = Instant::now();
-                        // 토스트는 첫 실패에만: Error 토스트는 수동 닫기라 재시도마다 다시 띄우면
-                        // 닫아도 계속 되살아난다. 이후엔 상태바 '저장 실패'(hover=원인)가 담당.
-                        if self.save_fail_count == 1 {
-                            self.toast_error(trf(
-                                self.lang,
-                                "셀렉 저장 실패: {} — 폴더 쓰기 권한·용량을 확인하세요",
-                                &[&msg],
-                            ));
-                        }
-                        self.save_error = Some(msg);
+                    // 토스트는 첫 실패에만: Error 토스트는 수동 닫기라 재시도마다 다시 띄우면
+                    // 닫아도 계속 되살아난다. 이후엔 상태바 '저장 실패'(hover=원인)가 담당.
+                    if self.save_fail_count == 1 {
+                        self.toast_error(trf(
+                            self.lang,
+                            "셀렉 저장 실패: {} — 폴더 쓰기 권한·용량을 확인하세요",
+                            &[&msg],
+                        ));
                     }
+                    self.save_error = Some(msg);
                 }
             }
         }
@@ -1735,7 +1974,8 @@ impl eframe::App for RawBlowApp {
         let now = Instant::now();
         self.frame_ms = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
         self.last_frame = now;
-        self.apply_display_color(frame);
+        self.apply_display_color(ctx, frame);
+        self.guard_close_during_job(ctx);
 
         // [개발 전용] 벤치 모드: env RB_BENCH 설정 시 그리드를 자동 스크롤하며 썸네일 채움을 기록.
         // 디버그 빌드에만 포함(릴리즈 바이너리에는 들어가지 않음).
@@ -1797,7 +2037,8 @@ impl eframe::App for RawBlowApp {
         self.request_meta(ctx);
         self.request_preload();
         self.request_prefetch_window(); // 현재 위치 주변만 디스크 캐시 워밍(폴더 전체 플러드 금지).
-        self.save_sidecar_if_due();
+        self.save_sidecar_if_due(ctx);
+        self.retry_unread_sidecar(ctx);
         self.trim_cache_if_due(); // 세션 중 주기적 캐시 상한 정리(드물게 — 전경 I/O 비경합).
 
         // 프리뷰(현재 주변)는 즉시 리페인트로 빠르게 채운다.
@@ -1892,13 +2133,11 @@ impl eframe::App for RawBlowApp {
     /// on_exit는 "glow" 피처가 켜져 있으면 `on_exit(&mut self, Option<&glow::Context>)`인데,
     /// 이 앱은 default-features=false + wgpu 빌드(glow 미포함)라 인자 없는 형태다.
     fn on_exit(&mut self) {
+        self.stop_job_on_exit();
         if self.sidecar_dirty {
-            if let Some(folder) = &self.folder {
-                let entries: Vec<Entry> = self.items.iter().map(|i| i.entry.clone()).collect();
-                // 결과는 버린다 — 창이 이미 닫히는 중이라 실패해도 알릴 UI가 없다(재시도 불가,
-                // 다음 실행이 직전 정상 사이드카를 복원하는 것이 최선의 폴백).
-                let _ = sidecar::save_scoped(folder, &entries, self.scan_recursive);
-            }
+            // 결과는 버린다 — 창이 이미 닫히는 중이라 실패해도 알릴 UI가 없다(재시도 불가,
+            // 다음 실행이 직전 정상 사이드카를 복원하는 것이 최선의 폴백).
+            let _ = self.write_sidecar();
         }
         // 다음 실행에서 이어볼 수 있게 지금 보던 사진을 기록(#86). 바로 아래 저장에 실려 나간다.
         self.remember_folder_position();
@@ -1914,6 +2153,11 @@ impl RawBlowApp {
     /// 모달 뒤에) 단일 보기로 돌아오면 메뉴가 다시 뜬다.
     fn ui_screen(&mut self, ctx: &egui::Context) {
         self.look_button_drawn = false;
+        let grid_was_shown = std::mem::take(&mut self.grid_shown);
+        // 단일 보기·전체화면·설정에서 그리드로 왔거나 폴더를 막 읽었으면 보던 사진 줄부터 보인다.
+        if !grid_was_shown && self.grid_active() {
+            self.scroll_grid_to_current();
+        }
         if self.folder.is_none() {
             self.ui_open(ctx);
         } else if self.licenses.is_some() {
@@ -2060,10 +2304,11 @@ impl RawBlowApp {
 
         // 키로 실행되는 동작은 고정 키(아래 화살표·Esc와 루프 밖 Enter·?·F1) 아니면 저장된 맵 하나다(#123).
         // 맵은 한 키에 동작 하나라 겹쳐 실행되거나 둘 다 막히는 키가 없다.
+        let mut space_used = false;
         ctx.input(|i| {
             use egui::Key;
             for ev in &i.events {
-                let egui::Event::Key { key, pressed: true, modifiers, .. } = ev else {
+                let egui::Event::Key { key, pressed: true, modifiers, repeat, .. } = ev else {
                     continue;
                 };
                 if has_unsupported_macos_ctrl(*modifiers) {
@@ -2080,12 +2325,25 @@ impl RawBlowApp {
                     _ if shortcut_key_locked(*key, *modifiers) => {}
                     _ => {
                         if let Resolve::One(action) = self.cfg.shortcuts.resolve(&chord_from_key(*key, *modifiers)) {
-                            self.apply_shortcut(action);
+                            space_used |= *key == Key::Space;
+                            // 키를 누르고 있어 반복되는 입력은 되돌리기·다시 실행만 받는다. 분류·토글까지
+                            // 받으면 조금 길게 누른 것이 여러 장을 분류하거나 켰다 끄기를 되풀이한다.
+                            if !*repeat || matches!(action, ShortcutAction::Undo | ShortcutAction::Redo) {
+                                self.apply_shortcut(action);
+                            }
                         }
                     }
                 }
             }
         });
+
+        // egui는 Tab으로 포커스가 간 버튼을 Space로도 누른다. 단축키로 쓴 Space는 지워서
+        // 한 번 눌러 창맞춤 전환과 「폴더 열기」가 함께 일어나지 않게 한다.
+        if space_used {
+            ctx.input_mut(|i| {
+                i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, .. }))
+            });
+        }
 
         // 모달을 여는 키(전송 Enter, 단축키 오버레이 ?·F1·⇧/)는 여기서 소비한다(#63/#66 회귀 수정).
         // 소비하지 않으면 handle_keys가 모달을 연 바로 그 프레임에, 새로 열린 전송 다이얼로그·
@@ -2109,7 +2367,7 @@ impl RawBlowApp {
 
         // 마우스 휠 이동(단일 뷰): 창맞춤 상태에서 Ctrl 없이 휠 → 사진 넘김.
         // (확대 상태이거나 Ctrl 휠은 photo_view에서 줌으로 처리.)
-        if self.view == ViewMode::Single && self.fit && !modifiers.ctrl && !modifiers.command && !look_menu_open {
+        if !self.grid_active() && self.fit && !modifiers.ctrl && !modifiers.command && !look_menu_open {
             if scroll < -1.0 {
                 self.advance(1);
             } else if scroll > 1.0 {
@@ -2151,7 +2409,7 @@ impl RawBlowApp {
                     // #49: AF 포인트 표시 중이면 측거점 기준으로 확대(photo_view가 pan 보정).
                     self.af_zoom_pending = self.show_af;
                 } else {
-                    self.fit = true;
+                    self.fit_to_window();
                     self.pan = Vec2::ZERO;
                     self.af_zoom_pending = false;
                 }
@@ -2168,7 +2426,7 @@ impl RawBlowApp {
             ShortcutAction::Jump => self.jump_open = true,
             // 그리드 보기에서만 연다(툴바 「일괄」 버튼도 그리드에만 있다).
             ShortcutAction::Bulk => {
-                if self.view == ViewMode::Grid {
+                if self.grid_active() {
                     self.bulk_open = true;
                     self.bulk_searched = false;
                     self.bulk_hits.clear();

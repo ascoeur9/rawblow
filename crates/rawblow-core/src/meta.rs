@@ -125,10 +125,13 @@ fn read_exif_inner(path: &Path) -> Option<ExifInfo> {
     // 가장 큰 임베디드(파일 끝의 거대한 프리뷰)에는 EXIF가 없고, 앞쪽 1920급 프리뷰
     // (보통 오프셋 ~6KB)에 APP1 EXIF가 들어있다 → 임베디드 JPEG들을 차례로 시도한다.
     if kind_of(path) == Some(Kind::Raw) {
-        // 앞 2MB만 읽어도 EXIF 품은 프리뷰를 보통 포함(56MB 전체 읽기 회피).
-        if let Ok(prefix) = read_prefix(path, 2 * 1024 * 1024) {
-            if let Some(info) = scan_embedded_exif(&prefix) {
-                return Some(info);
+        // 앞 2MB만 읽어도 EXIF 품은 프리뷰를 보통 포함(56MB 전체 읽기 회피). APP1은 JPEG 맨 앞이라
+        // 대개 256KB로 끝난다 — 디코딩마다 불리는 경로라 적게 읽는 쪽부터 시도한다.
+        for size in [256 * 1024, 2 * 1024 * 1024] {
+            if let Ok(prefix) = read_prefix(path, size) {
+                if let Some(info) = scan_embedded_exif(&prefix) {
+                    return Some(info);
+                }
             }
         }
         // 드물게 앞부분에 없으면 전체에서 재스캔.
@@ -210,13 +213,8 @@ pub fn orientation(path: &Path) -> u16 {
         }
     }
     // 3) 표준 컨테이너: kamadak.
-    if let Ok(file) = std::fs::File::open(path) {
-        let mut reader = std::io::BufReader::new(file);
-        if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
-            if let Some(o) = from_exif(&exif) {
-                return o;
-            }
-        }
+    if let Some(o) = container_exif(path).as_ref().and_then(from_exif) {
+        return o;
     }
     // 4) RAW의 임베디드 JPEG EXIF(앞 2MB).
     if kind_of(path) == Some(Kind::Raw) {
@@ -239,7 +237,7 @@ fn scan_embedded_orientation(bytes: &[u8]) -> Option<u16> {
     while i + 3 < bytes.len() {
         if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
             let mut c = std::io::Cursor::new(&bytes[i..]);
-            if let Ok(exif) = exif::Reader::new().read_from_container(&mut c) {
+            if let Some(exif) = parse_container(&mut c) {
                 let v = exif
                     .get_field(Tag::Orientation, In::PRIMARY)
                     .and_then(|f| f.value.get_uint(0))
@@ -303,16 +301,158 @@ fn tiff_ifd0_orientation(buf: &[u8]) -> Option<u16> {
     None
 }
 
+/// 컨테이너의 EXIF를 읽는다. 항목 하나가 깨져 있어도(값 위치가 범위 밖 등) 나머지는 쓴다 —
+/// 그러지 않으면 멀쩡한 Orientation·촬영 정보까지 함께 사라진다.
+fn parse_container<R: std::io::BufRead + std::io::Seek>(reader: &mut R) -> Option<Exif> {
+    exif::Reader::new()
+        .continue_on_error(true)
+        .read_from_container(reader)
+        .or_else(|e| e.distill_partial_result(|_| {}))
+        .ok()
+}
+
+/// 파일의 EXIF. TIFF 구조(NEF·ARW·CR2·DNG·PEF·TIF)는 촬영 정보 IFD만 골라 읽는다 — kamadak에
+/// 그대로 넘기면 **파일 전체**를 읽는데, 색 판정([`color_hint`]) 때문에 디코딩마다 불리는
+/// 경로라 95MB NEF면 썸네일 한 장에 95MB를 읽게 된다.
+fn container_exif(path: &Path) -> Option<Exif> {
+    let mut file = std::fs::File::open(path).ok()?;
+    if let Some(mut src) = TiffSource::open(&mut file) {
+        return exif::Reader::new()
+            .continue_on_error(true)
+            .read_raw(src.compact()?)
+            .or_else(|e| e.distill_partial_result(|_| {}))
+            .ok();
+    }
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).ok()?;
+    parse_container(&mut std::io::BufReader::new(file))
+}
+
+/// 표준 TIFF 파일을 필요한 자리만 읽는 창.
+struct TiffSource<'a> {
+    file: &'a mut std::fs::File,
+    len: u64,
+    le: bool,
+    /// 마지막으로 읽은 구간. IFD와 그 값들은 모여 있어 대부분 여기서 끝난다.
+    window: Vec<u8>,
+    window_at: u64,
+}
+
+impl<'a> TiffSource<'a> {
+    const WINDOW: u64 = 64 * 1024;
+    /// 값 하나의 상한. 촬영 정보는 모두 짧은 문자열·숫자라, 스트립 목록·ICC·XMP처럼 긴 값은 뺀다.
+    const MAX_VALUE: u64 = 4096;
+    const MAX_ENTRIES: u64 = 4096;
+
+    /// 표준 TIFF(버전 42)가 아니면 None.
+    fn open(file: &'a mut std::fs::File) -> Option<Self> {
+        let len = file.metadata().ok()?.len();
+        let mut src = TiffSource { file, len, le: true, window: Vec::new(), window_at: 0 };
+        src.le = match src.bytes(0, 4)? {
+            b"II*\0" => true,
+            b"MM\0*" => false,
+            _ => return None,
+        };
+        Some(src)
+    }
+
+    fn bytes(&mut self, at: u64, n: u64) -> Option<&[u8]> {
+        use std::io::{Read, Seek};
+        let end = at.checked_add(n).filter(|&e| e <= self.len)?;
+        if at < self.window_at || end > self.window_at + self.window.len() as u64 {
+            // 값이 IFD 바로 앞에 오는 파일도 있어 요청 자리의 조금 앞에서부터 읽는다.
+            let start = if end <= Self::WINDOW { 0 } else { at.saturating_sub(Self::WINDOW / 4) };
+            let want = (end - start).max(Self::WINDOW);
+            self.window.clear();
+            self.window_at = start;
+            self.file.seek(std::io::SeekFrom::Start(start)).ok()?;
+            self.file.take(want).read_to_end(&mut self.window).ok()?;
+        }
+        let from = (at - self.window_at) as usize;
+        self.window.get(from..from + n as usize)
+    }
+
+    fn u16(&self, b: &[u8]) -> u16 {
+        let b = [b[0], b[1]];
+        if self.le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }
+    }
+
+    fn u32(&self, b: &[u8]) -> u32 {
+        let b = [b[0], b[1], b[2], b[3]];
+        if self.le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
+    }
+
+    fn put(&self, v: u32) -> [u8; 4] {
+        if self.le { v.to_le_bytes() } else { v.to_be_bytes() }
+    }
+
+    /// IFD0·Exif·GPS·Interop IFD만 담은 작은 TIFF.
+    fn compact(&mut self) -> Option<Vec<u8>> {
+        let mut out = self.bytes(0, 8)?.to_vec();
+        let ifd0 = self.u32(&out[4..8]);
+        let at = self.copy_ifd(ifd0, 0, &mut out)?;
+        let at = self.put(at);
+        out[4..8].copy_from_slice(&at);
+        Some(out)
+    }
+
+    /// IFD 하나를 `out` 끝에 옮기고 새 위치를 돌려준다. 깨진 항목은 빼고 나머지를 옮긴다.
+    /// `depth`: 0 = IFD0, 1 = Exif, 2 = GPS·Interop(더 내려가지 않는다).
+    fn copy_ifd(&mut self, at: u32, depth: u8, out: &mut Vec<u8>) -> Option<u32> {
+        let at = at as u64;
+        let head = self.bytes(at, 2)?;
+        let head = [head[0], head[1]];
+        let count = (self.u16(&head) as u64).min(Self::MAX_ENTRIES).min((self.len - at - 2) / 12);
+        let table = self.bytes(at + 2, count * 12)?.to_vec();
+        let mut kept: Vec<u8> = Vec::with_capacity(table.len());
+        for e in table.as_chunks::<12>().0 {
+            let (tag, ty, n, value) = (self.u16(e), self.u16(&e[2..]), self.u32(&e[4..]) as u64, self.u32(&e[8..]));
+            let child = match (depth, tag) {
+                (0, 0x8769) => Some(1),          // Exif IFD
+                (0, 0x8825) | (1, 0xA005) => Some(2), // GPS · Interop IFD
+                _ => None,
+            };
+            let unit = match ty {
+                1 | 2 | 6 | 7 => 1,
+                3 | 8 => 2,
+                4 | 9 | 11 => 4,
+                5 | 10 | 12 => 8,
+                _ => 0, // 모르는 형식은 값 칸을 그대로 둔다(kamadak도 값을 읽지 않는다)
+            };
+            let moved = if let Some(depth) = child {
+                self.copy_ifd(value, depth, out)
+            } else if unit * n <= 4 {
+                kept.extend_from_slice(e);
+                continue;
+            } else if unit * n <= Self::MAX_VALUE {
+                self.bytes(value as u64, unit * n).map(|v| {
+                    let at = out.len() as u32;
+                    out.extend_from_slice(v);
+                    at
+                })
+            } else {
+                None
+            };
+            if let Some(at) = moved {
+                kept.extend_from_slice(&e[..8]);
+                kept.extend_from_slice(&self.put(at));
+            }
+        }
+        let at = out.len() as u32;
+        let count = (kept.len() / 12) as u16;
+        out.extend_from_slice(&if self.le { count.to_le_bytes() } else { count.to_be_bytes() });
+        out.extend_from_slice(&kept);
+        out.extend_from_slice(&[0; 4]); // 다음 IFD 없음
+        Some(at)
+    }
+}
+
 fn read_container(path: &Path) -> Option<ExifInfo> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
-    Some(build(&exif))
+    Some(build(&container_exif(path)?))
 }
 
 fn read_bytes(bytes: &[u8]) -> Option<ExifInfo> {
     let mut cursor = std::io::Cursor::new(bytes);
-    let exif = exif::Reader::new().read_from_container(&mut cursor).ok()?;
+    let exif = parse_container(&mut cursor)?;
     Some(build(&exif))
 }
 
@@ -331,6 +471,10 @@ fn read_bmff_exif(path: &Path) -> Option<ExifInfo> {
 /// EXIF IFD와 그 값들은 파일 앞쪽(거대한 센서 데이터 앞)에 모여 있어 2MB 프리픽스로
 /// 충분하다. 드물게 값 오프셋이 프리픽스를 넘어가면 전체를 읽어 재시도한다.
 fn read_nonstandard_tiff(path: &Path) -> Option<ExifInfo> {
+    // 다른 형식(RW2·RAF 등)까지 2MB씩 읽지 않게 머리말부터 본다.
+    if !patch_tiff_version(&mut read_prefix(path, 4).ok()?) {
+        return None;
+    }
     let mut data = read_prefix(path, 2 * 1024 * 1024).ok()?;
     if !patch_tiff_version(&mut data) {
         return None;
@@ -378,7 +522,11 @@ fn patch_tiff_version(data: &mut [u8]) -> bool {
 }
 
 fn read_raw_exif(data: Vec<u8>) -> Option<ExifInfo> {
-    let exif = exif::Reader::new().read_raw(data).ok()?;
+    let exif = exif::Reader::new()
+        .continue_on_error(true)
+        .read_raw(data)
+        .or_else(|e| e.distill_partial_result(|_| {}))
+        .ok()?;
     Some(build(&exif))
 }
 

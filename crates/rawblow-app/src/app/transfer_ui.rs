@@ -6,7 +6,7 @@ use std::path::Path;
 
 // 리네임 모드(#26)는 마지막 사용 옵션 저장(#57)을 위해 core config로 이동.
 use rawblow_core::config::{
-    dest_is_open_folder, same_folder, OrganizeDefaults, RenameMode, TransferDefaults,
+    dest_is_open_folder, path_in_folder, same_folder, OrganizeDefaults, RenameMode, TransferDefaults,
     TRANSFER_FLAT_SUBFOLDER,
 };
 
@@ -173,12 +173,26 @@ pub(super) struct ProgressJob {
     rx: crossbeam_channel::Receiver<JobMsg>,
     cancel: Arc<AtomicBool>,
     latest: Progress,
+    /// 지금까지 옮긴 파일(원래 경로 → 새 경로).
+    moved: Vec<(PathBuf, PathBuf)>,
     /// 완료 후 폴더 재오픈 방식.
     reopen: Option<ReopenMode>,
     /// 결과 다이얼로그의 "대상 폴더 열기"에 쓸 경로.
     dest: Option<PathBuf>,
     /// 이 작업이 폴더 정리(true)인지 전송(false)인지(#63). 결과창 제목 분리에 쓴다.
     organize: bool,
+    /// 작업 중에 창을 닫으려 했는지.
+    close: CloseRequest,
+}
+
+/// 작업이 도는 동안 받은 창 닫기 요청. 그냥 닫으면 스레드가 파일 중간에서 죽는다.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CloseRequest {
+    None,
+    /// 계속할지 중단하고 닫을지 묻는 중.
+    Ask,
+    /// 지금 파일까지 마치면 닫는다.
+    WhenStopped,
 }
 
 impl RawBlowApp {
@@ -397,8 +411,8 @@ impl RawBlowApp {
                                     ui,
                                     &[
                                         (tr(lang, "한 폴더로"), "selected"),
-                                        (tr(lang, "라벨별 (QWER)"), "pick/hold"),
-                                        (tr(lang, "별점별 (12345)"), "1–5star"),
+                                        (tr(lang, "라벨별"), "pick/hold"),
+                                        (tr(lang, "별점별"), "1–5star"),
                                         (tr(lang, "색 태그별"), "@tag"),
                                     ],
                                     split_sel,
@@ -668,6 +682,11 @@ impl RawBlowApp {
             self.transfer = None;
             return;
         }
+        if do_start && st.action == Action::Move && !self.ready_to_move(true) {
+            // 창을 열어 둔다 — 바뀐 목록을 다시 보거나 복사로 바꿀 수 있게.
+            st.confirm_move = false;
+            do_start = false;
+        }
         if do_start {
             self.start_transfer(&st);
         } else {
@@ -775,9 +794,11 @@ impl RawBlowApp {
             rx,
             cancel,
             latest: Progress::default(),
+            moved: Vec::new(),
             reopen,
             dest: Some(dest),
             organize: false,
+            close: CloseRequest::None,
         });
     }
 
@@ -820,7 +841,7 @@ impl RawBlowApp {
         let in_place = self
             .folder
             .as_ref()
-            .map(|f| dest.starts_with(f))
+            .map(|f| path_in_folder(&dest, f).is_some())
             .unwrap_or(false);
         let reopen = match action {
             Action::Move if in_place => Some(ReopenMode::Recursive),
@@ -833,10 +854,46 @@ impl RawBlowApp {
             rx,
             cancel,
             latest: Progress::default(),
+            moved: Vec::new(),
             reopen,
             dest: Some(dest),
             organize: true,
+            close: CloseRequest::None,
         });
+    }
+
+    /// 전송·정리 도중의 창 닫기를 막고 진행 창에서 묻는다. 작업이 없으면 그대로 닫힌다.
+    pub(super) fn guard_close_during_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.progress else { return };
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if job.close == CloseRequest::None {
+                job.close = CloseRequest::Ask;
+            }
+        }
+    }
+
+    /// 창 닫기를 거치지 않고 앱이 끝날 때(맥 ⌘Q 등) 작업을 멈추고 지금 파일이 끝나기를 잠시 기다린다.
+    /// 끊긴 네트워크 드라이브에서 앱이 영영 안 꺼지지 않게 20초까지만. 다 기다리지 못해도 그때까지
+    /// 옮긴 파일의 분류는 새 자리로 이어 둔다(저장은 이어지는 on_exit가 한다).
+    pub(super) fn stop_job_on_exit(&mut self) {
+        self.stop_job_within(Duration::from_secs(20));
+    }
+
+    fn stop_job_within(&mut self, wait: Duration) {
+        let Some(mut job) = self.progress.take() else { return };
+        job.cancel.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + wait;
+        while let Ok(msg) = job.rx.recv_deadline(deadline) {
+            match msg {
+                JobMsg::Progress(mut p) => job.moved.append(&mut p.moved),
+                JobMsg::Done(report) => {
+                    job.moved = report.moved;
+                    break;
+                }
+            }
+        }
+        self.follow_moved(&job.moved);
     }
 
     /// 진행 모달(#35): 채널을 비워 진행률을 갱신하고, 완료(Done)면 후처리(재오픈+결과)로 전환.
@@ -849,7 +906,10 @@ impl RawBlowApp {
         let mut disconnected = false;
         loop {
             match job.rx.try_recv() {
-                Ok(JobMsg::Progress(p)) => job.latest = p,
+                Ok(JobMsg::Progress(mut p)) => {
+                    job.moved.append(&mut p.moved);
+                    job.latest = p;
+                }
                 Ok(JobMsg::Done(r)) => {
                     done_report = Some(r);
                     break;
@@ -866,6 +926,12 @@ impl RawBlowApp {
             let reopen = job.reopen;
             let dest = job.dest.clone();
             self.progress = None;
+            // 다시 열기 전에: open_folder가 옮긴 자리로 분류를 저장하고, 새 목록이 그것을 읽는다.
+            self.follow_moved(&report.moved);
+            if job.close == CloseRequest::WhenStopped {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close); // 분류 저장은 on_exit가 한다.
+                return;
+            }
             match reopen {
                 Some(ReopenMode::Current) => {
                     if let Some(folder) = self.folder.clone() {
@@ -892,7 +958,13 @@ impl RawBlowApp {
         if disconnected {
             // 작업 스레드가 Done 없이 종료(패닉 등, #63). 무음으로 닫지 않고 실패 리포트를
             // 띄워 작업이 죽었음을 알린다 — 사용자가 결과를 오해하지 않게.
+            let moved = std::mem::take(&mut job.moved);
             self.progress = None;
+            self.follow_moved(&moved);
+            if job.close == CloseRequest::WhenStopped {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
             let report = TransferReport {
                 failed: vec![(PathBuf::from("-"), tr(lang, "작업이 예기치 않게 중단되었습니다").to_string())],
                 ..Default::default()
@@ -913,6 +985,7 @@ impl RawBlowApp {
             0.0
         };
         let mut do_cancel = false;
+        let mut close = job.close;
 
         // 뒤 화면 어둡게 + 클릭 차단.
         let screen = ctx.screen_rect();
@@ -956,16 +1029,46 @@ impl RawBlowApp {
                 let y = ui.cursor().top();
                 ui.painter().hline(r.left()..=r.right(), y, Stroke::new(1.0_f32, theme::LINE));
                 ui.add_space(12.0);
+                match close {
+                    CloseRequest::None => {}
+                    CloseRequest::Ask => {
+                        ui.label(egui::RichText::new(tr(lang, "작업이 아직 끝나지 않았습니다. 지금 닫으면 남은 파일은 처리하지 않고 원래 자리에 그대로 둡니다.")).font(prop(12.5)).color(theme::WARN));
+                        ui.add_space(12.0);
+                    }
+                    CloseRequest::WhenStopped => {
+                        ui.label(egui::RichText::new(tr(lang, "지금 처리 중인 파일만 마치고 앱을 닫습니다")).font(prop(12.5)).color(theme::INK2));
+                    }
+                }
                 ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_btn(ui, tr(lang, "취소"), false).clicked() {
-                            do_cancel = true;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match close {
+                        CloseRequest::None => {
+                            if toggle_btn(ui, tr(lang, "취소"), false).clicked() {
+                                do_cancel = true;
+                            }
                         }
+                        CloseRequest::Ask => {
+                            if toggle_btn(ui, tr(lang, "멈추고 닫기"), false).clicked() {
+                                do_cancel = true;
+                                close = CloseRequest::WhenStopped;
+                            }
+                            ui.add_space(8.0);
+                            if toggle_btn(ui, tr(lang, "계속 진행"), false).clicked() {
+                                close = CloseRequest::None;
+                            }
+                        }
+                        CloseRequest::WhenStopped => {}
                     });
                 });
             });
 
-        if do_cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc && close == CloseRequest::Ask {
+            close = CloseRequest::None; // Esc는 물음만 닫는다. 작업은 계속한다.
+        } else if esc {
+            do_cancel = true;
+        }
+        job.close = close;
+        if do_cancel {
             // 취소 신호만 보내고 모달은 유지 — 작업 스레드가 다음 파일 직전에 멈춰 Done을 보낸다.
             job.cancel.store(true, Ordering::Relaxed);
         }
@@ -1265,6 +1368,10 @@ impl RawBlowApp {
             self.organize = None;
             return;
         }
+        if do_start && st.action == Action::Move && !self.ready_to_move(false) {
+            st.confirm_move = false;
+            do_start = false;
+        }
         if do_start {
             self.start_organize(&st);
         } else {
@@ -1276,6 +1383,123 @@ impl RawBlowApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn job(rx: crossbeam_channel::Receiver<JobMsg>) -> ProgressJob {
+        ProgressJob {
+            title: "전송",
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            latest: Progress::default(),
+            moved: Vec::new(),
+            reopen: None,
+            dest: None,
+            organize: false,
+            close: CloseRequest::None,
+        }
+    }
+
+    /// 창 닫기 요청이 온 프레임을 그리고, 앱이 창에 보낸 명령을 돌려준다.
+    fn frame(app: &mut RawBlowApp, close: bool) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        if close {
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        }
+        let out = egui::Context::default().run(input, |ctx| {
+            app.guard_close_during_job(ctx);
+            if app.progress.is_some() {
+                app.ui_progress(ctx);
+            }
+        });
+        out.viewport_output.into_values().flat_map(|v| v.commands).collect()
+    }
+
+    /// 전송 중에 창을 닫으면 바로 닫지 않고 묻는다. 멈추고 닫기를 고르면 작업이 끝난 뒤 닫는다.
+    #[test]
+    fn closing_during_a_job_waits_for_the_current_file() {
+        use egui::ViewportCommand::{CancelClose, Close};
+        RawBlowApp::settings_qa_begin();
+        let mut app = RawBlowApp::for_settings_qa();
+        assert!(!frame(&mut app, true).contains(&CancelClose), "작업이 없으면 그냥 닫힌다");
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        app.progress = Some(job(rx));
+        assert!(frame(&mut app, true).contains(&CancelClose));
+        assert_eq!(app.progress.as_ref().unwrap().close, CloseRequest::Ask);
+
+        app.progress.as_mut().unwrap().close = CloseRequest::WhenStopped;
+        let cmds = frame(&mut app, true);
+        assert!(cmds.contains(&CancelClose) && !cmds.contains(&Close), "아직 파일을 처리하는 중");
+        let _ = tx.send(JobMsg::Done(TransferReport::default()));
+        assert!(frame(&mut app, false).contains(&Close));
+        assert!(app.progress.is_none() && app.result.is_none());
+    }
+
+    /// 창 닫기를 거치지 않고 끝날 때(맥 ⌘Q)는 작업을 멈추고, 지금 파일이 끝날 때까지 기다린다.
+    #[test]
+    fn quitting_during_a_job_stops_it_and_keeps_moved_labels() {
+        RawBlowApp::settings_qa_begin();
+        let mut app = crate::app::tests::filter_app(1);
+        app.folder = Some("Z:/filter".into());
+        let from = app.items[0].entry.display.clone();
+        let to = PathBuf::from("Z:/filter/JPG/IMG_0000.JPG");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let job = job(rx);
+        let cancel = job.cancel.clone();
+        app.progress = Some(job);
+        let moved = vec![(from, to.clone())];
+        let worker = std::thread::spawn(move || {
+            let t = Instant::now();
+            while !cancel.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50)); // 지금 파일을 마치는 시간
+            let _ = tx.send(JobMsg::Done(TransferReport { moved, ..Default::default() }));
+        });
+        app.stop_job_on_exit();
+        worker.join().unwrap();
+        assert_eq!(app.items[0].entry.display, to);
+        assert!(app.sidecar_dirty, "옮긴 자리로 저장할 것이 남아 있다");
+    }
+
+    /// 다 기다리지 못하고 끝나도, 그때까지 옮긴 파일의 분류는 새 자리로 이어진다.
+    #[test]
+    fn quitting_before_the_job_ends_keeps_labels_of_files_already_moved() {
+        RawBlowApp::settings_qa_begin();
+        let mut app = crate::app::tests::filter_app(3);
+        app.folder = Some("Z:/filter".into());
+        let pair = |i: usize| {
+            let from = app.items[i].entry.display.clone();
+            let to = PathBuf::from(format!("Z:/filter/JPG/IMG_{i:04}.JPG"));
+            (from, to)
+        };
+        let (first, second, last) = (pair(0), pair(1), pair(2).0);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let report = |m: &(PathBuf, PathBuf)| JobMsg::Progress(Progress { moved: vec![m.clone()], ..Default::default() });
+        app.progress = Some(job(rx));
+        tx.send(report(&first)).unwrap();
+        frame(&mut app, false); // 화면이 이미 받아 간 보고
+        tx.send(report(&second)).unwrap(); // 종료하면서 받는 보고
+        app.stop_job_within(Duration::from_millis(20));
+        let at: Vec<_> = app.items.iter().map(|i| i.entry.display.clone()).collect();
+        assert_eq!(at, [first.1, second.1, last]);
+        assert!(app.sidecar_dirty);
+    }
+
+    /// 작업이 결과 없이 죽어도(스레드 패닉) 그때까지 옮긴 파일의 분류는 이어진다.
+    #[test]
+    fn a_crashed_job_keeps_labels_of_files_already_moved() {
+        RawBlowApp::settings_qa_begin();
+        let mut app = crate::app::tests::filter_app(2);
+        app.folder = Some("Z:/filter".into());
+        let (from, to) = (app.items[0].entry.display.clone(), PathBuf::from("Z:/filter/JPG/IMG_0000.JPG"));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(JobMsg::Progress(Progress { moved: vec![(from, to.clone())], ..Default::default() })).unwrap();
+        drop(tx);
+        app.progress = Some(job(rx));
+        frame(&mut app, false);
+        assert!(app.progress.is_none() && app.result.is_some());
+        assert_eq!(app.items[0].entry.display, to);
+    }
 
     #[test]
     fn rename_rule_off_is_none() {

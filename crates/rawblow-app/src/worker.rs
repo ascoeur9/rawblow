@@ -100,9 +100,8 @@ impl Worker {
             cv: Condvar::new(),
         });
 
-        // 백그라운드(프리페치) 레인은 일부 스레드만 처리한다. 느린 디스크에서 모든 워커가
+        // 백그라운드(프리페치) 레인은 스레드 하나(1번)만 처리한다. 느린 디스크에서 모든 워커가
         // 프리페치 읽기에 매달리면 전경(보이는 셀)이 대역폭을 못 얻어 굶는다.
-        let bg_threads = (threads / 2).clamp(1, 2);
         // 스레드 0은 Preview·Normal 전용 — Thumb 레인을 절대 받지 않는다. 스크롤 중 모든 스레드가
         // 썸네일 디코딩에 묶여 있을 때도, 스레드 0은 곧바로 Preview를 집어 단일뷰 지연을 방지한다.
         // 나머지 스레드는 기존 우선순위(Preview > Thumb > Normal > Bg)로 모든 레인을 처리한다.
@@ -115,7 +114,7 @@ impl Worker {
             // 스레드 0은 Preview/Normal 전용(스레드 수가 2 이상일 때만). 단일 스레드 환경에서는
             // 유일한 워커라 전체 레인을 처리해야 한다.
             let serves_thumb = idx > 0 || threads < 2;
-            let serves_bg = serves_thumb && idx < bg_threads;
+            let serves_bg = idx == 1 || threads < 2;
             std::thread::spawn(move || loop {
                 // 최신 우선으로 한 요청을 꺼낸다(레인 우선순위 + LIFO). 없으면 대기.
                 let req = {
@@ -353,5 +352,34 @@ fn empty_image() -> DecodedImage {
         color_managed: false,
         full_raw: false,
         source_histo: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 스레드가 몇 개든 프리페치(Bg) 레인을 처리하는 스레드가 있다. 하나뿐이면 그 스레드가 맡는다.
+    #[test]
+    fn background_lane_is_served_for_every_thread_count() {
+        for n in 1..=4 {
+            let dir = std::env::temp_dir().join(format!("rb_worker_bg_{}_{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("a.jpg");
+            image::RgbImage::from_pixel(8, 8, image::Rgb([9, 9, 9])).save(&path).unwrap();
+            let w = Worker::new(n, dir.join("cache"));
+            w.request_background(DecodeRequest {
+                id: 1,
+                path,
+                full_raw: false,
+                max_edge: Some(320),
+                thumb: true,
+                prefetch: true,
+                generation: 0,
+            });
+            let served = w.rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(served, "스레드 {n}개에서 프리페치가 처리되지 않는다");
+        }
     }
 }

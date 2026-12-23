@@ -50,6 +50,17 @@ pub fn trf(lang: Lang, ko: &'static str, args: &[&str]) -> String {
 fn fmt_lookup(ko: &str) -> Option<(&'static str, &'static str)> {
     Some(match ko {
         "{} 항목 로드" => ("Loaded {} items", "{} 項目を読み込み"),
+        "셀렉 읽기 실패: {} — 기존 셀렉을 덮어쓰지 않도록 다시 읽힐 때까지 저장을 미룹니다" => (
+            "Failed to read selections: {} — saving is paused until readable to avoid overwriting them",
+            "セレクトの読み込みに失敗: {} — 上書きを防ぐため、再び読み込めるまで保存を保留します",
+        ),
+        "셀렉 읽기 실패: {} — 기존 셀렉이 사라질 수 있어 이동을 시작하지 않았습니다. 복사는 할 수 있습니다." => (
+            "Failed to read selections: {} — move wasn't started to avoid losing saved selections. You can still copy.",
+            "セレクトの読み込みに失敗: {} — 既存のセレクトが失われる恐れがあるため、移動を開始しませんでした。コピーはできます。",
+        ),
+        " · 미적 점수 계산 실패 {}장" => (" · aesthetic scoring failed: {}", " · 美的スコア算出失敗 {}枚"),
+        "이 폴더 {}장" => ("{} in this folder", "このフォルダ {}枚"),
+        "{}: 판정 근거 자세히" => ("{}: reason details", "{}: 判定根拠の詳細"),
         // 설정 「LUT 폴더」 설명(#125 후속).
         ".cube {}개" => (".cube files: {}", ".cube {}個"),
         // 상한(500)을 넘어 잘렸을 때: 전체, 보이는 개수 순.
@@ -181,6 +192,28 @@ pub fn detect_os_lang() -> Lang {
 /// (en, ja) 번역 룩업. 표는 Opus 번역(#30) 기반. 서식 문자열은 호출부 match로 처리하므로 제외.
 fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
     Some(match ko {
+        "기존 셀렉을 다시 불러왔습니다" => ("Saved selections restored", "既存のセレクトを再読み込みしました"),
+        "기존 셀렉을 다시 불러왔습니다. 옮길 목록이 바뀌었을 수 있으니 확인한 뒤 다시 시작하세요." => (
+            "Saved selections restored — the files to move may have changed. Check the list and start again.",
+            "既存のセレクトを再読み込みしました。移動対象が変わった可能性があるため、一覧を確認してからもう一度開始してください。",
+        ),
+        "기존 셀렉을 읽지 못했습니다. 덮어쓰지 않도록 저장을 미루고 있습니다." => (
+            "Couldn't read saved selections. Saving is paused to avoid overwriting them.",
+            "既存のセレクトを読み込めませんでした。上書きを防ぐため保存を保留しています。",
+        ),
+        "작업이 아직 끝나지 않았습니다. 지금 닫으면 남은 파일은 처리하지 않고 원래 자리에 그대로 둡니다." => (
+            "The operation isn't finished yet. If you close now, remaining files won't be processed and will stay where they are.",
+            "処理がまだ終わっていません。今閉じると、残りのファイルは処理されず元の場所にそのまま残ります。",
+        ),
+        "멈추고 닫기" => ("Stop and Close", "中止して閉じる"),
+        "지금 처리 중인 파일만 마치고 앱을 닫습니다" => (
+            "The app will close after the current file finishes",
+            "現在のファイルの処理が終わり次第、アプリを閉じます",
+        ),
+        "미적 점수를 한 장도 계산하지 못했습니다 — 결과를 적용하지 않아 기존 셀렉은 그대로입니다" => (
+            "Couldn't compute any aesthetic scores — results weren't applied and existing selections were kept",
+            "美的スコアを1枚も算出できませんでした — 結果は適用せず、既存のセレクトはそのままです",
+        ),
         "사진 셀렉 뷰어" => ("Photo Culling Viewer", "写真セレクトビューア"),
         // #91 AI 컬링 판정 근거
         "AI 제안: 좋음" => ("AI suggestion: Good", "AI 提案: 良い"),
@@ -191,7 +224,6 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
         "얼굴 있음 (풍경 장르)" => ("Face present (landscape genre)", "顔あり (風景ジャンル)"),
         "지정 객체 없음" => ("Selected object not found", "指定オブジェクトなし"),
         "AI 제안일 뿐 확정 판정이 아닙니다 — 최종 선택은 직접 확인하세요" => ("AI suggestion, not a final verdict — review before deciding", "AI の提案であり確定判定ではありません — 最終判断はご自身で"),
-        "I: 판정 근거 자세히" => ("I: reason details", "I: 判定根拠の詳細"),
         "폴더 열기" => ("Open Folder", "フォルダを開く"),
         "해제" => ("Clear", "解除"),
         "전체" => ("All", "すべて"),
@@ -228,8 +260,8 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
         ),
         "폴더 나누기" => ("Folder Split", "フォルダ分け"),
         "한 폴더로" => ("One folder", "1つのフォルダへ"),
-        "라벨별 (QWER)" => ("By label (QWER)", "ラベル別 (QWER)"),
-        "별점별 (12345)" => ("By rating (12345)", "評価別 (12345)"),
+        "라벨별" => ("By label", "ラベル別"),
+        "별점별" => ("By rating", "評価別"),
         "색 태그별" => ("By color tag", "色タグ別"),
         "선택한 사진을 대상 폴더 한곳에 둡니다. 지금 열린 폴더는 고를 수 없습니다." => (
             "Puts selected photos in one destination folder. The currently open folder cannot be chosen.",
@@ -664,6 +696,7 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
         "파일명 일부를 입력하세요" => ("Enter part of a filename", "ファイル名の一部を入力してください"),
         // #62 사이드카 저장 실패(상태바 3번째 상태 — saving…/saved는 영문 고정이라 표 제외)
         "저장 실패" => ("Save failed", "保存失敗"),
+        "읽기 실패" => ("Read failed", "読込失敗"),
         // #66 단축키 치트시트 오버레이 — 제목·부제·섹션·행 설명·키캡 낱말.
         // ("파일"·"점프"·"보류"·"제외"·"해제"·"별점"·"폴더 열기"·"전송"·"닫기"는 위에 이미 있어 재사용.)
         "단축키" => ("Keyboard Shortcuts", "ショートカット"),
@@ -767,7 +800,6 @@ fn lookup(ko: &str) -> Option<(&'static str, &'static str)> {
             "Analyzes only files protected in-camera (read-only)",
             "カメラ本体でプロテクトした(読み取り専用)カットだけを分析します",
         ),
-        "이 폴더 {}장" => ("{} in this folder", "このフォルダ {}枚"),
         // ── #142 AI 컬링 검사 섹션 「모두 해제」 ──
         "모두 해제" => ("Clear All", "すべて解除"),
         "검사와 고급 옵션을 모두 끕니다 (결과 지정·범위는 그대로)" => (
@@ -887,7 +919,7 @@ mod tests {
     #[test]
     fn issue91_cull_reason_strings_translated() {
         // #91 판정 근거 문구가 En/Ja에서 한국어로 폴백되지 않는지, 서식 슬롯 수가 같은지.
-        for ko in ["AI 제안: 좋음", "AI 제안: 탈락", "AI 컬링: 촬영 정보 조건 밖이라 판정하지 않음", "상세 근거를 산출하지 못했습니다", "얼굴 없음 (얼굴 조건)", "얼굴 있음 (풍경 장르)", "지정 객체 없음", "AI 제안일 뿐 확정 판정이 아닙니다 — 최종 선택은 직접 확인하세요", "I: 판정 근거 자세히"] {
+        for ko in ["AI 제안: 좋음", "AI 제안: 탈락", "AI 컬링: 촬영 정보 조건 밖이라 판정하지 않음", "상세 근거를 산출하지 못했습니다", "얼굴 없음 (얼굴 조건)", "얼굴 있음 (풍경 장르)", "지정 객체 없음", "AI 제안일 뿐 확정 판정이 아닙니다 — 최종 선택은 직접 확인하세요"] {
             assert_ne!(tr(Lang::En, ko), ko, "En 번역 누락: {ko}");
             assert_ne!(tr(Lang::Ja, ko), ko, "Ja 번역 누락: {ko}");
         }
@@ -903,6 +935,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 소스에 직접 적힌 `tr`/`trf` 문구가 모두 제 표에 있다. `trf` 문구를 `tr` 표에 넣으면
+    /// 영어·일본어 화면에 한국어가 그대로 나온다.
+    #[test]
+    fn every_literal_string_is_in_its_table() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    sources(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        /// `(인자, "문구"` 꼴이면 문구를 돌려준다. 이스케이프가 든 문구는 건너뛴다.
+        fn literal(call: &str) -> Option<&str> {
+            let rest = call.trim_start().trim_start_matches(|c: char| c.is_alphanumeric() || "_.&".contains(c));
+            let rest = rest.strip_prefix("()").unwrap_or(rest).trim_start().strip_prefix(',')?;
+            let text = rest.trim_start().strip_prefix('"')?;
+            let text = &text[..text.find('"')?];
+            (!text.contains('\\')).then_some(text)
+        }
+        let mut files = Vec::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let (mut seen, mut missing) = (0, Vec::new());
+        for f in files.iter().filter(|f| !f.ends_with("i18n.rs")) {
+            let src = std::fs::read_to_string(f).unwrap();
+            for (name, fmt) in [("tr(", false), ("trf(", true)] {
+                for (at, _) in src.match_indices(name) {
+                    if src[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let Some(ko) = literal(&src[at + name.len()..]) else { continue };
+                    if !ko.chars().any(|c| ('가'..='힣').contains(&c)) {
+                        continue;
+                    }
+                    seen += 1;
+                    if (if fmt { super::fmt_lookup(ko) } else { super::lookup(ko) }).is_none() {
+                        missing.push(format!("{}: {ko}", f.file_name().unwrap().to_string_lossy()));
+                    }
+                }
+            }
+        }
+        assert!(seen > 300, "문구를 {seen}개밖에 못 찾았다 — 검사 방식이 소스와 어긋났다");
+        assert!(missing.is_empty(), "번역 표에 없는 문구:\n{}", missing.join("\n"));
     }
 
     #[test]
@@ -956,7 +1035,6 @@ mod tests {
             "필터 초기화",
             "읽기 전용(프로텍트)만",
             "니콘 바디 프로텍트(파일 읽기 전용) 컷만 분석합니다",
-            "이 폴더 {}장",
             "모두 해제",
             "검사와 고급 옵션을 모두 끕니다 (결과 지정·범위는 그대로)",
             "지정 안 함",

@@ -637,6 +637,7 @@ fn settings_tag_name_row(
 impl RawBlowApp {
     pub(super) fn ui_settings(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
+        let overlays_before = (self.cfg.show_exif, self.cfg.show_histogram);
         // 포인터가 입력칸에 포커스를 주는 프레임에는 위젯이 키도 함께 받게 한다.
         let rebind_id = egui::Id::new(SHORTCUT_REBIND_ID);
         if text_input_focused(ctx) {
@@ -1154,6 +1155,7 @@ impl RawBlowApp {
                             }
                             if settings_action_btn(ui, tr(lang, "캐시 삭제")).clicked() {
                                 let _ = cache::clear(&config::cache_dir());
+                                self.prefetched.clear(); // 지운 썸네일을 다시 만들어 둔다.
                                 self.cache_size = Some(cache::dir_size(&config::cache_dir()));
                                 self.toast_info(tr(lang, "썸네일 캐시를 삭제했습니다").into());
                             }
@@ -1291,6 +1293,7 @@ impl RawBlowApp {
         if do_reset {
             let last_folder = self.cfg.last_folder.clone();
             let recent_folders = self.cfg.recent_folders.clone();
+            let folder_resume = self.cfg.folder_resume.clone();
             let transfer_defaults = self.cfg.transfer_defaults.clone();
             let organize_defaults = self.cfg.organize_defaults.clone();
             let prev_lang = self.lang;
@@ -1299,6 +1302,7 @@ impl RawBlowApp {
             self.cfg = Config::default();
             self.cfg.last_folder = last_folder;
             self.cfg.recent_folders = recent_folders;
+            self.cfg.folder_resume = folder_resume;
             self.cfg.transfer_defaults = transfer_defaults;
             self.cfg.organize_defaults = organize_defaults;
             // LUT 폴더도 기본(미지정)으로 — 툴바 LUT 목록을 다시 읽는다.
@@ -1340,8 +1344,13 @@ impl RawBlowApp {
             self.settings_back();
         }
         self.grid_cols = self.cfg.grid_cols.clamp(4, 12);
-        self.show_exif = self.cfg.show_exif;
-        self.show_hist = self.cfg.show_histogram;
+        // 여기서 바꾼 것만 화면에 옮긴다. 키로 잠시 끄고 켠 상태를 설정을 열었다고 되돌리지 않는다.
+        if self.cfg.show_exif != overlays_before.0 {
+            self.show_exif = self.cfg.show_exif;
+        }
+        if self.cfg.show_histogram != overlays_before.1 {
+            self.show_hist = self.cfg.show_histogram;
+        }
     }
 
     fn poll_shortcut_rebind(&mut self, ctx: &egui::Context, lang: Lang) {
@@ -2083,6 +2092,18 @@ mod tests {
         assert_eq!(qa.app.lut_dir_status, rawblow_core::lut::CubeDir::Unset, "목록도 다시 읽는다");
         assert_eq!(qa.app.cfg.look.name, "", "룩도 기본(없음)");
         assert_ne!(qa.app.look_gen, look_gen, "룩이 바뀌었으니 화면 텍스처를 다시 칠한다");
+    }
+
+    /// 기본값 복원은 설정만 되돌린다. 폴더마다 기억한 「보던 사진」은 사용자 기록이라 남긴다.
+    #[test]
+    fn settings_qa_reset_keeps_the_last_viewed_photo_of_each_folder() {
+        let mut qa = SettingsQa::new();
+        qa.app.cfg.set_folder_resume("Z:/a", "IMG_0009.JPG");
+        qa.app.cfg.large_badges = false;
+        qa.click_exact("복원");
+        qa.click_exact("복원");
+        assert!(qa.app.cfg.large_badges, "복원이 실행됐다");
+        assert_eq!(qa.app.cfg.folder_resume_file("Z:/a"), Some("IMG_0009.JPG"));
     }
 
     /// 기본값 복원 직후 화면은 조정 없는 텍스처다(#130). 룩은 처음부터 없음이라 조정만 바뀐 경우.

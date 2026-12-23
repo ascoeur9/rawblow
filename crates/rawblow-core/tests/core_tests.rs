@@ -1247,6 +1247,55 @@ fn transfer_progress_cancel_stops_midway() {
     assert_eq!(report.transferred, 1, "취소 전 1건만 전송");
 }
 
+/// 이동은 파일마다 옮긴 직후에 보고한다. 다음 파일을 준비하다 멈춘 채 앱이 꺼져도 앞서 옮긴 기록이 남는다.
+#[test]
+fn moves_are_reported_before_the_next_file_starts() {
+    use rawblow_core::organize::{self, OrganizeKey, OrganizeRequest};
+    for organizing in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for n in 0..3 {
+            std::fs::write(src.join(format!("F{n}.JPG")), b"x").unwrap();
+        }
+        let mut entries = scan::scan_folder(&src, false, rawblow_core::SortOrder::Name);
+        for e in entries.iter_mut() {
+            e.label = Label::Pick;
+        }
+        let mut reported = Vec::new();
+        let mut on = |p: &transfer::Progress| {
+            if let [(from, _)] = &p.moved[..] {
+                assert_eq!(from.file_name().unwrap(), p.current.as_str(), "다음 파일로 넘어가기 전에 온다");
+            }
+            reported.extend(p.moved.iter().cloned());
+            assert_eq!(reported.len(), p.done, "앞 파일까지 모두 보고된 상태다");
+            true
+        };
+        let conflict = transfer::ConflictPolicy::AutoIncrement;
+        let (action, dest) = (transfer::Action::Move, tmp.path().join("dst"));
+        let report = if organizing {
+            let req = OrganizeRequest { entries: &entries, key: OrganizeKey::Extension, action, dest_root: dest, conflict };
+            organize::organize_with_progress(&req, &mut on)
+        } else {
+            let req = transfer::TransferRequest {
+                entries: &entries,
+                labels: vec![Label::Pick],
+                stars: vec![],
+                action,
+                companions: transfer::Companions::Both,
+                dest,
+                split: transfer::TransferSplit::None,
+                conflict,
+                tags: vec![],
+                rename: None,
+            };
+            transfer::execute_with_progress(&req, &mut on)
+        };
+        assert_eq!(report.moved.len(), 3);
+        assert_eq!(reported, report.moved, "마지막 파일까지");
+    }
+}
+
 // ── #34 폴더 자동 분류 ─────────────────────────────────────────────
 
 #[test]
@@ -2177,4 +2226,126 @@ fn transfer_split_rerun_into_source_root_leaves_files_in_place() {
         );
         assert_eq!(dir_contents(&root.join("hold")), [("IMG_0002.JPG".to_string(), "jpg2".to_string())], "{action:?}");
     }
+}
+
+// ── 정리·전송 이동과 분류 기록 ─────────────────────────────────────
+
+/// 하위 폴더에 있던 사진을 「정리 → 이동」으로 옮겨도 라벨·별점이 새 자리로 따라간다.
+/// 파일명이 겹쳐 새 이름이 붙은 사진도 마찬가지다.
+#[test]
+fn moved_files_keep_their_labels_after_reopen() {
+    use rawblow_core::organize::{organize, OrganizeKey, OrganizeRequest};
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    for (d, label_byte) in [("day1", b"1"), ("day2", b"2")] {
+        std::fs::create_dir(r.join(d)).unwrap();
+        std::fs::write(r.join(d).join("DSC_0001.JPG"), label_byte).unwrap();
+    }
+    std::fs::write(r.join("day1/DSC_0002.JPG"), b"3").unwrap();
+    let mut e = scan::scan_folder(r, true, rawblow_core::SortOrder::Name);
+    for (i, x) in e.iter_mut().enumerate() {
+        x.label = Label::Pick;
+        x.stars = i as u8 + 1;
+    }
+    let want: std::collections::BTreeMap<Vec<u8>, u8> =
+        e.iter().map(|x| (std::fs::read(&x.display).unwrap(), x.stars)).collect();
+    sidecar::save_scoped(r, &e, true).unwrap();
+
+    let rep = organize(&OrganizeRequest {
+        entries: &e,
+        key: OrganizeKey::Date,
+        action: transfer::Action::Move,
+        dest_root: r.to_path_buf(),
+        conflict: transfer::ConflictPolicy::AutoIncrement,
+    });
+    assert_eq!(rep.moved.len(), 3);
+    assert_eq!(rep.renamed.len(), 1, "같은 이름 하나는 새 이름이 붙는다");
+
+    let moved = rep.moved.iter().cloned().collect();
+    assert!(e.iter_mut().all(|x| x.relocate(&moved)));
+    sidecar::save_scoped(r, &e, true).unwrap();
+
+    let mut again = scan::scan_folder(r, true, rawblow_core::SortOrder::Name);
+    sidecar::apply(&sidecar::load(r).unwrap(), &mut again, r);
+    let got: std::collections::BTreeMap<Vec<u8>, u8> =
+        again.iter().map(|x| (std::fs::read(&x.display).unwrap(), x.stars)).collect();
+    assert_eq!(got, want, "내용이 같은 사진에 같은 별점");
+    assert!(again.iter().all(|x| x.label == Label::Pick));
+}
+
+/// 원본을 남기는 복사는 옮긴 기록이 없다(분류를 새 경로로 돌리면 원본이 분류를 잃는다).
+#[test]
+fn copy_reports_no_moved_files() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    std::fs::write(r.join("A.JPG"), b"x").unwrap();
+    let mut e = scan::scan_folder(r, false, rawblow_core::SortOrder::Name);
+    e[0].label = Label::Pick;
+    for (action, n) in [(transfer::Action::Copy, 0), (transfer::Action::Move, 1)] {
+        let out = t.path().join(format!("{action:?}"));
+        let rep = transfer::execute(&pick_req(&e, action, &out));
+        assert_eq!((rep.transferred, rep.moved.len()), (1, n), "{action:?}: {:?}", rep.failed);
+    }
+}
+
+/// 윈도우·맥처럼 대소문자를 구분하지 않는 디스크에서는 `jpg`와 `JPG`가 같은 폴더다.
+/// 리눅스에서는 심볼릭 링크로 흉내 낸다.
+#[cfg(unix)]
+#[test]
+fn organize_by_extension_leaves_files_already_in_the_same_folder() {
+    use rawblow_core::organize::{organize, OrganizeKey, OrganizeRequest};
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    std::fs::create_dir(r.join("jpg")).unwrap();
+    std::fs::write(r.join("jpg/DSC_0001.JPG"), b"x").unwrap();
+    let e = scan::scan_folder(r, true, rawblow_core::SortOrder::Name);
+    if !r.join("JPG").exists() {
+        std::os::unix::fs::symlink(r.join("jpg"), r.join("JPG")).unwrap();
+    }
+    let rep = organize(&OrganizeRequest {
+        entries: &e,
+        key: OrganizeKey::Extension,
+        action: transfer::Action::Move,
+        dest_root: r.to_path_buf(),
+        conflict: transfer::ConflictPolicy::AutoIncrement,
+    });
+    assert_eq!((rep.in_place, rep.transferred), (1, 0));
+    assert!(r.join("jpg/DSC_0001.JPG").exists());
+}
+
+// ── 사이드카를 못 읽는 순간 ────────────────────────────────────────
+
+/// `session.json`이 있는데 읽지 못한 것(NAS 끊김·잠금)은 '없음'과 구분하고, 그 상태로는 저장하지 않는다.
+/// 나중에 읽히면 그사이 새로 매긴 분류는 두고 나머지를 저장본에서 채운다.
+#[test]
+fn unreadable_sidecar_is_reported_and_never_overwritten() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    assert!(matches!(sidecar::try_load(r), Ok(None)), "파일이 없으면 오류가 아니다");
+    for i in 1..=5 {
+        std::fs::write(r.join(format!("DSC_000{i}.JPG")), b"x").unwrap();
+    }
+    let mut e = scan::scan_folder(r, false, rawblow_core::SortOrder::Name);
+    for x in &mut e {
+        x.label = Label::Pick;
+        x.stars = 3;
+    }
+    sidecar::save_scoped(r, &e, false).unwrap();
+
+    // 같은 이름의 폴더로 바꿔 '있는데 못 읽는' 상태를 만든다(어느 OS·계정에서도 같다).
+    let main = sidecar::sidecar_path(r);
+    let aside = main.with_extension("aside");
+    std::fs::rename(&main, &aside).unwrap();
+    std::fs::create_dir(&main).unwrap();
+    assert!(sidecar::try_load(r).is_err());
+    let mut e = scan::scan_folder(r, false, rawblow_core::SortOrder::Name);
+    e[0].label = Label::Reject;
+    assert!(sidecar::save_scoped(r, &e, false).is_err(), "못 읽는 기록을 덮어쓰지 않는다");
+
+    std::fs::remove_dir(&main).unwrap();
+    std::fs::rename(&aside, &main).unwrap();
+    let saved = sidecar::try_load(r).unwrap().unwrap();
+    sidecar::apply_missing(&saved, &mut e, r);
+    assert_eq!((e[0].label, e[0].stars), (Label::Reject, 3), "새로 매긴 라벨은 두고 별점만 채운다");
+    assert!(e[1..].iter().all(|x| x.label == Label::Pick && x.stars == 3));
 }
