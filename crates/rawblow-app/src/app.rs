@@ -1523,12 +1523,7 @@ impl RawBlowApp {
             .unwrap_or_else(|| fallback.min(f.len() - 1));
         self.index = pos;
         self.keep_view_mode_on_move(); // 창맞춤이면 프리뷰로, 확대 중이면 ORIG 유지(#85)
-        if self.view == ViewMode::Grid {
-            self.selected.clear();
-            self.sel_anchor = Some(self.index);
-            let cols = self.grid_cols.clamp(4, 12);
-            self.grid_scroll_to = Some(self.index / cols);
-        }
+        self.settle_grid_cursor(); // 전체화면이면 그리드에서 고른 사진을 그대로 둔다.
     }
 
     /// 직전 컬링 편집을 되돌린다(#78, Ctrl/⌘Z). 값 복원 후 그 사진으로 뷰를 옮겨 바로 재평가할 수 있게 한다.

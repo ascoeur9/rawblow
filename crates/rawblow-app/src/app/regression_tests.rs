@@ -473,6 +473,23 @@ fn postponed_saves_are_not_reported_as_write_failures() {
     assert!(a.save_error.is_some() && matches!(a.toast.as_ref().map(|t| t.kind), Some(ToastKind::Error)));
 }
 
+/// 그리드에서 여러 장을 고르고 전체화면에서 되돌리기를 해도 고른 사진은 그대로다.
+#[test]
+fn undo_in_fullscreen_keeps_the_grid_selection() {
+    let mut a = app(12);
+    a.view = ViewMode::Grid;
+    a.selected = (0..10).collect();
+    a.fullscreen = true;
+    a.index = 3;
+    a.set_label(Label::Pick);
+    a.undo();
+    assert_eq!(a.items[3].entry.label, Label::Unrated);
+    assert_eq!(a.selected.len(), 10);
+    a.fullscreen = false;
+    a.redo();
+    assert!(a.selected.is_empty(), "그리드에서는 되돌린 사진으로 옮겨 간다");
+}
+
 // ── AI 컬링 ────────────────────────────────────────────────────
 
 fn run_cull(a: &mut RawBlowApp) {
