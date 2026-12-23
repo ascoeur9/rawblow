@@ -92,23 +92,40 @@ mod linux_fallback {
     /// 활성 언어의 글꼴을 앞에, 나머지 언어를 뒤에 둔다. 나눔고딕에는 일본 한자(黄·図 등)가 없어
     /// 일본어 UI에서 앞에 두면 두부(□)가 된다.
     pub fn fonts(lang: Lang) -> Vec<FontData> {
-        let ko = || load(Path::new(NANUM), 0).or_else(|| query("ko"));
-        let ja = || query("ja");
-        let found = match lang {
-            Lang::Ja => [ja(), ko()],
-            _ => [ko(), ja()],
-        };
-        found.into_iter().flatten().collect()
+        let order = if lang == Lang::Ja { ["ja", "ko"] } else { ["ko", "ja"] };
+        pick(order.map(|l| {
+            let nanum = (l == "ko").then(|| (PathBuf::from(NANUM), 0));
+            nanum.into_iter().chain(std::iter::once_with(move || query(l)).flatten())
+        }))
     }
 
-    /// fontconfig에 그 언어를 지원하는 글꼴을 묻는다. `fc-match`가 없으면 None.
-    fn query(lang: &str) -> Option<FontData> {
+    /// 언어마다 후보를 앞에서부터 보고 처음 읽히는 것을 쓴다. 앞 언어에서 이미 읽은 파일이면 다시
+    /// 읽지 않는다. Noto CJK처럼 언어별 번호만 다르고 글자는 다 담은 묶음 파일(수십 MB)이 답으로 온다.
+    pub(super) fn pick<C: Iterator<Item = (PathBuf, u32)>>(langs: impl IntoIterator<Item = C>) -> Vec<FontData> {
+        let mut used: Vec<PathBuf> = Vec::new();
+        let mut out = Vec::new();
+        for candidates in langs {
+            for (path, index) in candidates {
+                if used.contains(&path) {
+                    break;
+                }
+                if let Some(data) = load(&path, index) {
+                    used.push(path);
+                    out.push(data);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// fontconfig에 그 언어를 지원하는 글꼴(파일, 글꼴 번호)을 묻는다. `fc-match`가 없으면 None.
+    fn query(lang: &str) -> Option<(PathBuf, u32)> {
         let out = std::process::Command::new("fc-match")
             .args(["-f", "%{file}\n%{index}\n%{lang}", &format!(":lang={lang}")])
             .output()
             .ok()?;
-        let (path, index) = parse(&String::from_utf8_lossy(&out.stdout), lang)?;
-        load(&path, index)
+        parse(&String::from_utf8_lossy(&out.stdout), lang)
     }
 
     /// `fc-match`는 지원하는 글꼴이 없어도 가장 가까운 것을 답하므로 지원 언어를 확인한다.
@@ -120,10 +137,16 @@ mod linux_fallback {
         lines.next()?.split('|').any(|l| l.trim() == lang).then(|| (path.into(), index & 0xFFFF))
     }
 
-    /// egui는 TrueType·OpenType이 아닌 파일(Type 1·비트맵 등)을 받으면 패닉하므로 머리말을 확인한다.
+    /// egui는 TrueType·OpenType이 아닌 파일(Type 1·비트맵 등)이나 파일에 없는 글꼴 번호를 받으면
+    /// 패닉하므로 머리말을 확인한다.
     pub(super) fn load(path: &Path, index: u32) -> Option<FontData> {
         let bytes = std::fs::read(path).ok()?;
-        if !matches!(bytes.get(..4)?, [0, 1, 0, 0] | b"OTTO" | b"ttcf" | b"true") {
+        let count = match bytes.get(..4)? {
+            [0, 1, 0, 0] | b"OTTO" | b"true" => 1,
+            b"ttcf" => u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?),
+            _ => return None,
+        };
+        if index >= count {
             return None;
         }
         Some(FontData { index, ..FontData::from_owned(bytes) })
@@ -165,7 +188,8 @@ pub fn definitions(lang: Lang) -> FontDefinitions {
 
 #[cfg(all(test, not(any(target_os = "windows", target_os = "macos"))))]
 mod tests {
-    use super::linux_fallback::{load, parse};
+    use super::linux_fallback::{load, parse, pick};
+    use std::path::PathBuf;
 
     #[test]
     fn fc_match_answer_is_used_only_when_the_font_supports_the_language() {
@@ -174,13 +198,35 @@ mod tests {
         assert_eq!(parse("", "ko"), None);
     }
 
-    /// egui가 패닉하는 형식은 넘기지 않는다.
+    fn font_file(name: &str, bytes: &[u8]) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("rb_font_{}_{name}", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    /// egui가 패닉하는 형식과 파일에 없는 글꼴 번호는 넘기지 않는다.
     #[test]
-    fn non_opentype_files_are_skipped() {
-        let p = std::env::temp_dir().join(format!("rb_font_{}.pcf", std::process::id()));
-        std::fs::write(&p, b"\x01fcp0000").unwrap();
-        let got = load(&p, 0).is_none();
-        let _ = std::fs::remove_file(&p);
-        assert!(got);
+    fn fonts_egui_would_panic_on_are_skipped() {
+        let bitmap = font_file("a.pcf", b"\x01fcp0000");
+        let single = font_file("a.ttf", b"\0\x01\0\0rest");
+        let two = font_file("a.ttc", b"ttcf\0\x01\0\0\0\0\0\x02");
+        let got = [(&bitmap, 0), (&single, 0), (&single, 1), (&two, 1), (&two, 2)].map(|(p, i)| load(p, i).is_some());
+        for p in [&bitmap, &single, &two] {
+            let _ = std::fs::remove_file(p);
+        }
+        assert_eq!(got, [false, true, false, true, false]);
+    }
+
+    /// 두 언어에 같은 파일이 답으로 오면 번호가 달라도 한 번만 넣고, 못 읽는 후보는 건너뛴다.
+    #[test]
+    fn a_font_shared_by_both_languages_is_loaded_once() {
+        let a = font_file("shared.ttc", b"ttcf\0\x01\0\0\0\0\0\x02");
+        let b = font_file("other.ttf", b"\0\x01\0\0bbbb");
+        let missing = PathBuf::from("/no/such/font.ttf");
+        let n = |langs: [Vec<(PathBuf, u32)>; 2]| pick(langs.map(Vec::into_iter)).len();
+        let shared = n([vec![(missing.clone(), 0), (a.clone(), 1)], vec![(a.clone(), 0)]]);
+        let separate = n([vec![(a.clone(), 0)], vec![(b.clone(), 0)]]);
+        let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
+        assert_eq!((shared, separate), (1, 2));
     }
 }
