@@ -57,19 +57,77 @@ fn cjk_candidates(lang: Lang) -> Vec<&'static str> {
 /// 상한이 4인 이유: 일본어 UI 후보가 [YuGoth, meiryo, msgothic, malgun]로 한국어 폰트(malgun)가
 /// 맨 뒤다. 상한이 3이면 일본어 폰트 3개에서 잘려 malgun이 안 실리고, 설정 언어 메뉴의
 /// "한국어"(native_name)가 두부(□)로 깨졌다. 4로 올려 일본어 UI에서도 한국어 글리프를 커버한다.
-fn load_cjk_fonts(lang: Lang) -> Vec<(String, Vec<u8>)> {
-    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+fn load_cjk_fonts(lang: Lang) -> Vec<(String, FontData)> {
+    let mut out: Vec<(String, FontData)> = Vec::new();
     for path in cjk_candidates(lang) {
         if let Ok(bytes) = std::fs::read(path) {
-            if !bytes.is_empty() && !out.iter().any(|(_, b)| b.len() == bytes.len()) {
-                out.push((format!("cjk{}", out.len()), bytes));
+            if !bytes.is_empty() && !out.iter().any(|(_, f)| f.font.len() == bytes.len()) {
+                out.push((format!("cjk{}", out.len()), FontData::from_owned(bytes)));
                 if out.len() >= 4 {
                     break;
                 }
             }
         }
     }
+    // 리눅스: 한·일 글자를 모두 담은 Noto CJK가 위 경로에 없을 때만 언어별로 찾는다(#149).
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    if out.is_empty() {
+        for font in linux_fallback::fonts(lang) {
+            out.push((format!("cjk{}", out.len()), font));
+        }
+    }
     out
+}
+
+/// Noto CJK가 없는 리눅스의 한국어·일본어 글꼴(#149).
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+mod linux_fallback {
+    use egui::FontData;
+    use rawblow_core::config::Lang;
+    use std::path::{Path, PathBuf};
+
+    /// Ubuntu·Debian `fonts-nanum`.
+    const NANUM: &str = "/usr/share/fonts/truetype/nanum/NanumGothic.ttf";
+
+    /// 활성 언어의 글꼴을 앞에, 나머지 언어를 뒤에 둔다. 나눔고딕에는 일본 한자(黄·図 등)가 없어
+    /// 일본어 UI에서 앞에 두면 두부(□)가 된다.
+    pub fn fonts(lang: Lang) -> Vec<FontData> {
+        let ko = || load(Path::new(NANUM), 0).or_else(|| query("ko"));
+        let ja = || query("ja");
+        let found = match lang {
+            Lang::Ja => [ja(), ko()],
+            _ => [ko(), ja()],
+        };
+        found.into_iter().flatten().collect()
+    }
+
+    /// fontconfig에 그 언어를 지원하는 글꼴을 묻는다. `fc-match`가 없으면 None.
+    fn query(lang: &str) -> Option<FontData> {
+        let out = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}\n%{index}\n%{lang}", &format!(":lang={lang}")])
+            .output()
+            .ok()?;
+        let (path, index) = parse(&String::from_utf8_lossy(&out.stdout), lang)?;
+        load(&path, index)
+    }
+
+    /// `fc-match`는 지원하는 글꼴이 없어도 가장 가까운 것을 답하므로 지원 언어를 확인한다.
+    /// 변수폰트는 index 상위 16비트에 인스턴스 번호가 있어 하위 16비트(글꼴 번호)만 쓴다.
+    pub(super) fn parse(out: &str, lang: &str) -> Option<(PathBuf, u32)> {
+        let mut lines = out.lines();
+        let path = lines.next().filter(|p| !p.is_empty())?;
+        let index: u32 = lines.next()?.trim().parse().ok()?;
+        lines.next()?.split('|').any(|l| l.trim() == lang).then(|| (path.into(), index & 0xFFFF))
+    }
+
+    /// egui는 TrueType·OpenType이 아닌 파일(Type 1·비트맵 등)을 받으면 패닉하므로 머리말을 확인한다.
+    pub(super) fn load(path: &Path, index: u32) -> Option<FontData> {
+        let bytes = std::fs::read(path).ok()?;
+        if !matches!(bytes.get(..4)?, [0, 1, 0, 0] | b"OTTO" | b"ttcf" | b"true") {
+            return None;
+        }
+        Some(FontData { index, ..FontData::from_owned(bytes) })
+    }
 }
 
 /// CJK 폰트를 egui에 설치한다(활성 언어의 폰트를 primary로). 없으면 기본 폰트만(라틴) 사용.
@@ -84,11 +142,11 @@ pub fn definitions(lang: Lang) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let loaded = load_cjk_fonts(lang);
     let names: Vec<String> = loaded.iter().map(|(n, _)| n.clone()).collect();
-    for (name, bytes) in loaded {
+    for (name, data) in loaded {
         // `Arc<T>: From<T>` 이므로 `.into()`가 egui 버전과 무관하게 동작(0.29는 FontData,
         // 0.30+는 Arc<FontData>를 받음 — 업그레이드 대비 의도적 유지).
         #[allow(clippy::useless_conversion)]
-        fonts.font_data.insert(name, FontData::from_owned(bytes).into());
+        fonts.font_data.insert(name, data.into());
     }
     if !names.is_empty() {
         // Proportional: CJK 폰트들을 선두에 순서대로(앞이 우선, 뒤가 폴백) → 그다음 egui 기본(라틴).
@@ -103,4 +161,26 @@ pub fn definitions(lang: Lang) -> FontDefinitions {
         }
     }
     fonts
+}
+
+#[cfg(all(test, not(any(target_os = "windows", target_os = "macos"))))]
+mod tests {
+    use super::linux_fallback::{load, parse};
+
+    #[test]
+    fn fc_match_answer_is_used_only_when_the_font_supports_the_language() {
+        assert_eq!(parse("/f/a.ttc\n262145\nen|ko|ja", "ko"), Some(("/f/a.ttc".into(), 1)), "변수폰트 인스턴스 번호는 뺀다");
+        assert_eq!(parse("/f/DejaVuSans.ttf\n0\nen|kok|ru", "ko"), None, "지원하지 않는 언어(kok은 콘칸어)");
+        assert_eq!(parse("", "ko"), None);
+    }
+
+    /// egui가 패닉하는 형식은 넘기지 않는다.
+    #[test]
+    fn non_opentype_files_are_skipped() {
+        let p = std::env::temp_dir().join(format!("rb_font_{}.pcf", std::process::id()));
+        std::fs::write(&p, b"\x01fcp0000").unwrap();
+        let got = load(&p, 0).is_none();
+        let _ = std::fs::remove_file(&p);
+        assert!(got);
+    }
 }
