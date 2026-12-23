@@ -141,7 +141,7 @@ cargo build --release -p rawblow-app   # 실행물: target/release/rawblow(.exe)
 cargo run   --release -p rawblow-app
 ```
 
-Rust 1.80 이상, C 링커(MSVC Build Tools / gcc / clang)가 필요하고 Linux는 Vulkan 런타임이 있어야 합니다. 한글 폰트는 OS 폰트에서 자동으로 불러옵니다.
+Rust 1.88 이상, C 링커(MSVC Build Tools / gcc / clang)가 필요하고 Linux는 Vulkan 런타임이 있어야 합니다. 한글 폰트는 OS 폰트에서 자동으로 불러옵니다.
 
 배포용 클린 릴리스 빌드(단독 실행 + 빌드 경로·사용자명 제거)는 [`BUILD.md`](BUILD.md)를 보세요.
 
