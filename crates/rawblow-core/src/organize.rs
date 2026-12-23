@@ -163,7 +163,7 @@ pub fn organize(req: &OrganizeRequest) -> TransferReport {
 
 /// 진행 보고·취소를 받는 분류 실행(#34/#35). EXIF 읽기와 파일 이동을 항목 단위로
 /// 인터리브해 진행바가 자연스럽게 움직인다. `on_progress`가 `false`면 그 시점에서
-/// 중단(이미 옮긴 파일은 유지, `report.canceled=true`).
+/// 중단(이미 옮긴 파일은 유지, `report.canceled=true`). 이동 직후의 알림은 반환값을 보지 않는다.
 pub fn organize_with_progress(
     req: &OrganizeRequest,
     on_progress: &mut dyn FnMut(&Progress) -> bool,
@@ -179,6 +179,7 @@ pub fn organize_with_progress(
         total,
         bytes: 0,
         current: String::new(),
+        moved: Vec::new(),
     };
 
     for e in req.entries {
@@ -257,7 +258,7 @@ pub fn organize_with_progress(
                             None => {}
                         }
                         if req.action == Action::Move {
-                            report.note_moved(&src, &dst);
+                            report.note_moved(&src, &dst, &mut progress);
                         }
                         if let Some(new_name) = conflict_renamed {
                             if new_name != file_name {
@@ -269,6 +270,7 @@ pub fn organize_with_progress(
                 }
                 progress.done += 1;
                 progress.bytes = report.bytes;
+                progress.report_moved(on_progress);
             }
         }
     }

@@ -1824,8 +1824,16 @@ impl RawBlowApp {
     /// 새 자리로 저장돼 다시 열어도 남는다. 밖으로 나간 파일은 이 폴더의 기록이 아니다.
     fn follow_moved(&mut self, moved: &[(PathBuf, PathBuf)]) {
         let Some(folder) = &self.folder else { return };
-        let inside: std::collections::HashMap<PathBuf, PathBuf> =
-            moved.iter().filter(|(_, dst)| dst.starts_with(folder)).cloned().collect();
+        // 대상 폴더의 표기를 연 폴더에 맞춘다(대소문자만 다르게 입력한 경로). 한 폴더에 많이 옮기므로
+        // 폴더마다 한 번만 확인한다.
+        let mut dirs: std::collections::HashMap<&Path, Option<PathBuf>> = Default::default();
+        let mut inside: std::collections::HashMap<PathBuf, PathBuf> = Default::default();
+        for (src, dst) in moved {
+            let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else { continue };
+            if let Some(dir) = dirs.entry(dir).or_insert_with(|| config::path_in_folder(dir, folder)) {
+                inside.insert(src.clone(), dir.join(name));
+            }
+        }
         if inside.is_empty() {
             return;
         }

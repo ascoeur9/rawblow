@@ -105,11 +105,13 @@ pub struct TransferReport {
 
 impl TransferReport {
     /// 이동에 성공한 파일을 기록한다. 원본이 지워지지 않았으면 원본 잔존으로 센다(#63).
-    pub(crate) fn note_moved(&mut self, src: &Path, dst: &Path) {
+    pub(crate) fn note_moved(&mut self, src: &Path, dst: &Path, progress: &mut Progress) {
         if src.exists() {
             self.remove_failed.push(src.to_path_buf());
         } else {
-            self.moved.push((src.to_path_buf(), dst.to_path_buf()));
+            let pair = (src.to_path_buf(), dst.to_path_buf());
+            progress.moved.push(pair.clone());
+            self.moved.push(pair);
         }
     }
 }
@@ -126,6 +128,20 @@ pub struct Progress {
     pub bytes: u64,
     /// 현재 처리 중인 파일명.
     pub current: String,
+    /// 방금 옮긴 파일(원래 경로 → 새 경로). 한 번만 싣는다. 작업이 끝나기를 다 기다리지 못하고 앱을
+    /// 닫을 때, 그때까지 옮긴 파일의 분류를 이어 붙이는 데 쓴다.
+    pub moved: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Progress {
+    /// 옮긴 파일이 있으면 바로 보고한다. 다음 파일을 준비하다 멈춰도(정리의 촬영 정보 읽기 등) 이미
+    /// 옮긴 기록은 전해져 있게. 취소는 다음 파일 직전의 보고가 받는다.
+    pub(crate) fn report_moved(&mut self, on_progress: &mut dyn FnMut(&Progress) -> bool) {
+        if !self.moved.is_empty() {
+            on_progress(self);
+            self.moved.clear();
+        }
+    }
 }
 
 /// 동반 범위에 따라 항목에서 전송할 멤버를 고른다.
@@ -324,6 +340,7 @@ pub fn execute(req: &TransferRequest) -> TransferReport {
 
 /// 진행 보고·취소를 받는 전송 실행(#35). `on_progress`는 파일을 처리하기 직전 호출되며,
 /// `false`를 반환하면 그 시점에서 중단한다(이미 옮긴 파일은 유지, `report.canceled=true`).
+/// 이동은 파일을 옮긴 직후에도 알리려고 한 번 더 부르며([`Progress::moved`]), 그 반환값은 보지 않는다.
 /// 큰 폴더·느린 드라이브에서 UI가 멈춘 것처럼 보이지 않도록 백그라운드 스레드에서 호출한다.
 pub fn execute_with_progress(
     req: &TransferRequest,
@@ -338,6 +355,7 @@ pub fn execute_with_progress(
         total,
         bytes: 0,
         current: String::new(),
+        moved: Vec::new(),
     };
 
     for e in req.entries {
@@ -437,7 +455,7 @@ pub fn execute_with_progress(
                         None => {}
                     }
                     if req.action == Action::Move {
-                        report.note_moved(&src, &dst);
+                        report.note_moved(&src, &dst, &mut progress);
                     }
                     let final_name = conflict_renamed.unwrap_or(out_name);
                     if final_name != file_name {
@@ -448,6 +466,7 @@ pub fn execute_with_progress(
             }
             progress.done += 1;
             progress.bytes = report.bytes;
+            progress.report_moved(on_progress);
         }
     }
 

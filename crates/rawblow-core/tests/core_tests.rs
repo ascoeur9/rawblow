@@ -1247,6 +1247,55 @@ fn transfer_progress_cancel_stops_midway() {
     assert_eq!(report.transferred, 1, "취소 전 1건만 전송");
 }
 
+/// 이동은 파일마다 옮긴 직후에 보고한다. 다음 파일을 준비하다 멈춘 채 앱이 꺼져도 앞서 옮긴 기록이 남는다.
+#[test]
+fn moves_are_reported_before_the_next_file_starts() {
+    use rawblow_core::organize::{self, OrganizeKey, OrganizeRequest};
+    for organizing in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for n in 0..3 {
+            std::fs::write(src.join(format!("F{n}.JPG")), b"x").unwrap();
+        }
+        let mut entries = scan::scan_folder(&src, false, rawblow_core::SortOrder::Name);
+        for e in entries.iter_mut() {
+            e.label = Label::Pick;
+        }
+        let mut reported = Vec::new();
+        let mut on = |p: &transfer::Progress| {
+            if let [(from, _)] = &p.moved[..] {
+                assert_eq!(from.file_name().unwrap(), p.current.as_str(), "다음 파일로 넘어가기 전에 온다");
+            }
+            reported.extend(p.moved.iter().cloned());
+            assert_eq!(reported.len(), p.done, "앞 파일까지 모두 보고된 상태다");
+            true
+        };
+        let conflict = transfer::ConflictPolicy::AutoIncrement;
+        let (action, dest) = (transfer::Action::Move, tmp.path().join("dst"));
+        let report = if organizing {
+            let req = OrganizeRequest { entries: &entries, key: OrganizeKey::Extension, action, dest_root: dest, conflict };
+            organize::organize_with_progress(&req, &mut on)
+        } else {
+            let req = transfer::TransferRequest {
+                entries: &entries,
+                labels: vec![Label::Pick],
+                stars: vec![],
+                action,
+                companions: transfer::Companions::Both,
+                dest,
+                split: transfer::TransferSplit::None,
+                conflict,
+                tags: vec![],
+                rename: None,
+            };
+            transfer::execute_with_progress(&req, &mut on)
+        };
+        assert_eq!(report.moved.len(), 3);
+        assert_eq!(reported, report.moved, "마지막 파일까지");
+    }
+}
+
 // ── #34 폴더 자동 분류 ─────────────────────────────────────────────
 
 #[test]

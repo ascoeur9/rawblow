@@ -6,7 +6,7 @@ use std::path::Path;
 
 // 리네임 모드(#26)는 마지막 사용 옵션 저장(#57)을 위해 core config로 이동.
 use rawblow_core::config::{
-    dest_is_open_folder, same_folder, OrganizeDefaults, RenameMode, TransferDefaults,
+    dest_is_open_folder, path_in_folder, same_folder, OrganizeDefaults, RenameMode, TransferDefaults,
     TRANSFER_FLAT_SUBFOLDER,
 };
 
@@ -173,6 +173,8 @@ pub(super) struct ProgressJob {
     rx: crossbeam_channel::Receiver<JobMsg>,
     cancel: Arc<AtomicBool>,
     latest: Progress,
+    /// 지금까지 옮긴 파일(원래 경로 → 새 경로).
+    moved: Vec<(PathBuf, PathBuf)>,
     /// 완료 후 폴더 재오픈 방식.
     reopen: Option<ReopenMode>,
     /// 결과 다이얼로그의 "대상 폴더 열기"에 쓸 경로.
@@ -787,6 +789,7 @@ impl RawBlowApp {
             rx,
             cancel,
             latest: Progress::default(),
+            moved: Vec::new(),
             reopen,
             dest: Some(dest),
             organize: false,
@@ -833,7 +836,7 @@ impl RawBlowApp {
         let in_place = self
             .folder
             .as_ref()
-            .map(|f| dest.starts_with(f))
+            .map(|f| path_in_folder(&dest, f).is_some())
             .unwrap_or(false);
         let reopen = match action {
             Action::Move if in_place => Some(ReopenMode::Recursive),
@@ -846,6 +849,7 @@ impl RawBlowApp {
             rx,
             cancel,
             latest: Progress::default(),
+            moved: Vec::new(),
             reopen,
             dest: Some(dest),
             organize: true,
@@ -864,18 +868,27 @@ impl RawBlowApp {
         }
     }
 
-    /// 창 닫기를 거치지 않고 앱이 끝날 때(맥 ⌘Q 등) 작업을 멈추고 잠시 기다린다. 지금 파일을 마치게
-    /// 하고, 이미 옮긴 파일의 분류를 새 자리로 이어 둔다(저장은 이어지는 on_exit가 한다).
+    /// 창 닫기를 거치지 않고 앱이 끝날 때(맥 ⌘Q 등) 작업을 멈추고 지금 파일이 끝나기를 잠시 기다린다.
+    /// 끊긴 네트워크 드라이브에서 앱이 영영 안 꺼지지 않게 20초까지만. 다 기다리지 못해도 그때까지
+    /// 옮긴 파일의 분류는 새 자리로 이어 둔다(저장은 이어지는 on_exit가 한다).
     pub(super) fn stop_job_on_exit(&mut self) {
-        let Some(job) = self.progress.take() else { return };
+        self.stop_job_within(Duration::from_secs(20));
+    }
+
+    fn stop_job_within(&mut self, wait: Duration) {
+        let Some(mut job) = self.progress.take() else { return };
         job.cancel.store(true, Ordering::Relaxed);
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + wait;
         while let Ok(msg) = job.rx.recv_deadline(deadline) {
-            if let JobMsg::Done(report) = msg {
-                self.follow_moved(&report.moved);
-                return;
+            match msg {
+                JobMsg::Progress(mut p) => job.moved.append(&mut p.moved),
+                JobMsg::Done(report) => {
+                    job.moved = report.moved;
+                    break;
+                }
             }
         }
+        self.follow_moved(&job.moved);
     }
 
     /// 진행 모달(#35): 채널을 비워 진행률을 갱신하고, 완료(Done)면 후처리(재오픈+결과)로 전환.
@@ -888,7 +901,10 @@ impl RawBlowApp {
         let mut disconnected = false;
         loop {
             match job.rx.try_recv() {
-                Ok(JobMsg::Progress(p)) => job.latest = p,
+                Ok(JobMsg::Progress(mut p)) => {
+                    job.moved.append(&mut p.moved);
+                    job.latest = p;
+                }
                 Ok(JobMsg::Done(r)) => {
                     done_report = Some(r);
                     break;
@@ -937,7 +953,9 @@ impl RawBlowApp {
         if disconnected {
             // 작업 스레드가 Done 없이 종료(패닉 등, #63). 무음으로 닫지 않고 실패 리포트를
             // 띄워 작업이 죽었음을 알린다 — 사용자가 결과를 오해하지 않게.
+            let moved = std::mem::take(&mut job.moved);
             self.progress = None;
+            self.follow_moved(&moved);
             if job.close == CloseRequest::WhenStopped {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
@@ -1363,6 +1381,7 @@ mod tests {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             latest: Progress::default(),
+            moved: Vec::new(),
             reopen: None,
             dest: None,
             organize: false,
@@ -1431,6 +1450,46 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(app.items[0].entry.display, to);
         assert!(app.sidecar_dirty, "옮긴 자리로 저장할 것이 남아 있다");
+    }
+
+    /// 다 기다리지 못하고 끝나도, 그때까지 옮긴 파일의 분류는 새 자리로 이어진다.
+    #[test]
+    fn quitting_before_the_job_ends_keeps_labels_of_files_already_moved() {
+        RawBlowApp::settings_qa_begin();
+        let mut app = crate::app::tests::filter_app(3);
+        app.folder = Some("Z:/filter".into());
+        let pair = |i: usize| {
+            let from = app.items[i].entry.display.clone();
+            let to = PathBuf::from(format!("Z:/filter/JPG/IMG_{i:04}.JPG"));
+            (from, to)
+        };
+        let (first, second, last) = (pair(0), pair(1), pair(2).0);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let report = |m: &(PathBuf, PathBuf)| JobMsg::Progress(Progress { moved: vec![m.clone()], ..Default::default() });
+        app.progress = Some(job(rx));
+        tx.send(report(&first)).unwrap();
+        frame(&mut app, false); // 화면이 이미 받아 간 보고
+        tx.send(report(&second)).unwrap(); // 종료하면서 받는 보고
+        app.stop_job_within(Duration::from_millis(20));
+        let at: Vec<_> = app.items.iter().map(|i| i.entry.display.clone()).collect();
+        assert_eq!(at, [first.1, second.1, last]);
+        assert!(app.sidecar_dirty);
+    }
+
+    /// 작업이 결과 없이 죽어도(스레드 패닉) 그때까지 옮긴 파일의 분류는 이어진다.
+    #[test]
+    fn a_crashed_job_keeps_labels_of_files_already_moved() {
+        RawBlowApp::settings_qa_begin();
+        let mut app = crate::app::tests::filter_app(2);
+        app.folder = Some("Z:/filter".into());
+        let (from, to) = (app.items[0].entry.display.clone(), PathBuf::from("Z:/filter/JPG/IMG_0000.JPG"));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(JobMsg::Progress(Progress { moved: vec![(from, to.clone())], ..Default::default() })).unwrap();
+        drop(tx);
+        app.progress = Some(job(rx));
+        frame(&mut app, false);
+        assert!(app.progress.is_none() && app.result.is_some());
+        assert_eq!(app.items[0].entry.display, to);
     }
 
     #[test]

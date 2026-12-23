@@ -368,6 +368,33 @@ fn moved_files_keep_their_labels() {
     assert_eq!(moved.label, Label::Pick);
 }
 
+/// 대상 경로의 글자가 연 폴더와 달라도(윈도우·맥의 대소문자, 여기서는 심볼릭 링크) 같은 폴더 안이면
+/// 분류가 따라간다. 원래 하위 폴더에 있던 사진은 파일명만으로 되찾지 못해 여기에 기댄다.
+#[cfg(unix)]
+#[test]
+fn moved_files_keep_labels_when_the_path_is_spelled_differently() {
+    let dir = TempDir::new("spelling");
+    let folder = dir.0.join("Photos");
+    std::fs::create_dir_all(folder.join("day1")).unwrap();
+    std::fs::create_dir_all(folder.join("JPG")).unwrap();
+    write_photos(&folder.join("day1"), 1);
+    let alias = dir.0.join("alias");
+    std::os::unix::fs::symlink(&folder, &alias).unwrap();
+    let mut a = app(0);
+    a.folder = Some(folder.clone());
+    a.scan_recursive = true;
+    let from = folder.join("day1/IMG_0000.JPG");
+    a.items = vec![item(from.clone())];
+    a.items[0].entry.label = Label::Pick;
+    std::fs::rename(&from, folder.join("JPG/IMG_0000.JPG")).unwrap();
+    a.follow_moved(&[(from, alias.join("JPG/IMG_0000.JPG"))]);
+    a.write_sidecar().unwrap();
+
+    let mut entries = rawblow_core::scan::scan_folder(&folder, true, SortOrder::Name);
+    sidecar::apply(&sidecar::try_load(&folder).unwrap().unwrap(), &mut entries, &folder);
+    assert_eq!(entries[0].label, Label::Pick);
+}
+
 // ── AI 컬링 ────────────────────────────────────────────────────
 
 fn run_cull(a: &mut RawBlowApp) {

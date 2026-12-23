@@ -502,25 +502,25 @@ pub enum TransferDestMode {
     Fixed,
 }
 
+/// 경로의 `.`과 `..`를 디스크를 보지 않고 접는다.
+fn fold_dots(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// 두 경로가 같은 폴더를 가리키는지. 존재하면 canonicalize, 아니면 구성 요소로 비교.
 pub fn same_folder(a: &Path, b: &Path) -> bool {
     fn norm(p: &Path) -> PathBuf {
-        match p.canonicalize() {
-            Ok(c) => c,
-            Err(_) => {
-                let mut out = PathBuf::new();
-                for c in p.components() {
-                    match c {
-                        std::path::Component::CurDir => {}
-                        std::path::Component::ParentDir => {
-                            out.pop();
-                        }
-                        other => out.push(other.as_os_str()),
-                    }
-                }
-                out
-            }
-        }
+        p.canonicalize().unwrap_or_else(|_| fold_dots(p))
     }
     // 유닉스는 실제 폴더(장치·inode)로도 본다 — 대소문자를 무시하는 맥 디스크의 `jpg`와 `JPG`는
     // 경로 글자가 달라도 한 폴더다.
@@ -560,6 +560,29 @@ pub fn pictures_dir() -> PathBuf {
         return PathBuf::from(home).join("Pictures");
     }
     PathBuf::from("Pictures")
+}
+
+/// 심볼릭 링크와 작업 폴더까지 따져 `..`를 푼 경로. 아직 없는 끝부분은 있는 데까지 풀고 붙인다.
+fn real_location(path: &Path) -> PathBuf {
+    let found = path.ancestors().find_map(|a| Some((a.canonicalize().ok()?, path.strip_prefix(a).ok()?)));
+    match found {
+        Some((real, rest)) => fold_dots(&real.join(rest)),
+        None => path.to_path_buf(),
+    }
+}
+
+/// `path`가 `folder` 자신이거나 그 안이면, 앞부분을 `folder`의 표기로 바꾼 경로를 돌려준다.
+/// 윈도우·맥은 대소문자만 다른 경로도 같은 폴더라 글자 비교(`starts_with`)만으로는 놓친다.
+pub fn path_in_folder(path: &Path, folder: &Path) -> Option<PathBuf> {
+    // `사진/../밖`은 글자로는 `사진` 안이다. `..`가 있으면 실제 위치로 바꿔 본다.
+    let has_parent = path.components().any(|c| c == std::path::Component::ParentDir);
+    let real = has_parent.then(|| real_location(path));
+    let path = real.as_deref().unwrap_or(path);
+    if path.starts_with(folder) {
+        return Some(path.to_path_buf());
+    }
+    let same = path.ancestors().find(|a| same_folder(a, folder))?;
+    Some(folder.join(path.strip_prefix(same).ok()?))
 }
 
 /// 한 폴더 모드에서 dest가 지금 열린 폴더와 같으면 시작할 수 없다(#113).
@@ -1242,6 +1265,47 @@ mod tests {
         assert_eq!(c.transfer_default_dest(Some(&src), TransferSplit::None), PathBuf::from("/exports"));
         c.transfer_dest_folder.clear();
         assert_eq!(c.transfer_default_dest(Some(&src), TransferSplit::None), pictures_dir());
+    }
+
+    /// 글자가 다른 같은 폴더 안의 경로를 연 폴더의 표기로 맞춘다. 대소문자를 가리는 리눅스에서는
+    /// 심볼릭 링크로 확인한다.
+    #[test]
+    fn path_in_folder_follows_the_open_folder_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Photos");
+        std::fs::create_dir_all(folder.join("JPG")).unwrap();
+        let want = folder.join("JPG").join("a.jpg");
+        assert_eq!(path_in_folder(&want, &folder), Some(want.clone()));
+        assert_eq!(path_in_folder(&folder, &folder), Some(folder.clone()));
+        assert_eq!(path_in_folder(&dir.path().join("Photos2/a.jpg"), &folder), None);
+        assert_eq!(path_in_folder(Path::new("elsewhere/a.jpg"), &folder), None);
+        assert_eq!(path_in_folder(&folder.join("../Export"), &folder), None);
+        assert_eq!(path_in_folder(&folder.join("../Photos/JPG/a.jpg"), &folder), Some(want.clone()));
+        #[cfg(unix)]
+        let alias = {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&folder, &alias).unwrap();
+            alias
+        };
+        #[cfg(windows)]
+        let alias = dir.path().join("PHOTOS");
+        assert_eq!(path_in_folder(&alias.join("JPG").join("a.jpg"), &folder), Some(want));
+        assert_eq!(path_in_folder(&alias, &folder).as_deref(), Some(folder.as_path()));
+        // `..`는 글자가 아니라 실제 위치로 푼다: 링크가 가리키는 폴더의 부모, 작업 폴더 기준 상대 경로.
+        #[cfg(unix)]
+        {
+            let new = folder.join("Selected"); // 아직 없는 폴더
+            let link = dir.path().join("shortcut");
+            std::os::unix::fs::symlink(folder.join("JPG"), &link).unwrap();
+            assert_eq!(path_in_folder(&link.join("../Selected"), &folder), Some(new.clone()));
+            // 폴더 안의 링크가 바깥을 가리키면 그 부모도 바깥이다.
+            std::fs::create_dir_all(dir.path().join("Other/deep")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("Other/deep"), folder.join("out")).unwrap();
+            assert_eq!(path_in_folder(&folder.join("out/../Selected"), &folder), None);
+            let up: PathBuf = std::env::current_dir().unwrap().components().skip(1).map(|_| "..").collect();
+            let relative = up.join(new.strip_prefix("/").unwrap());
+            assert_eq!(path_in_folder(&relative, &folder), Some(new));
+        }
     }
 
     #[test]
