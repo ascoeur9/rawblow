@@ -4,7 +4,7 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use rawblow_core::color::{convert_display, InputColor, OutputColor};
-use rawblow_core::decode::{decode_file, DecodeOptions, DecodedImage};
+use rawblow_core::decode::{decode_file, orig_long_edge, DecodeOptions, DecodedImage};
 use rawblow_core::meta;
 use std::path::{Path, PathBuf};
 
@@ -177,7 +177,17 @@ fn misnamed_jpg_is_decoded_by_content() {
             assert_eq!((img.width, img.height, img.full_raw), (120, 80, full_raw), "{name}");
             assert_eq!(px(&img, 60, 40), [10, 200, 30], "{name}");
         }
+        assert_eq!(orig_long_edge(&p), Some(120), "{name}: 1:1 배율의 기준");
     }
+    // HEIC는 컨테이너에 적힌 크기를 쓴다.
+    let mut heic = b"\0\0\0\x10ftypheic\0\0\0\0\0\0\0\x14ispe\0\0\0\0".to_vec();
+    heic.extend(4032u32.to_be_bytes());
+    heic.extend(3024u32.to_be_bytes());
+    assert_eq!(orig_long_edge(&write(t.path(), "phone.jpg", &heic)), Some(4032));
+    // 반대로 이름만 .heic인 JPEG(Dropbox 카메라 업로드).
+    let mut jpeg = Vec::new();
+    JpegEncoder::new(&mut jpeg).write_image(&[90; 120 * 80 * 3], 120, 80, ExtendedColorType::Rgb8).unwrap();
+    assert_eq!(orig_long_edge(&write(t.path(), "camera.heic", &jpeg)), Some(120));
     let junk = write(t.path(), "junk.jpg", b"not an image at all");
     assert!(decode_file(&junk, DecodeOptions { full_raw: false, max_edge: Some(320) }).is_err());
 }

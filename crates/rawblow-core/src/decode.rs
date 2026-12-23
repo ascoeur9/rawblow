@@ -616,10 +616,13 @@ pub fn orig_long_edge(path: &Path) -> Option<u32> {
         // 일반 이미지는 헤더만 읽어 크기를 얻는다(픽셀 디코딩 없음). 긴 변만 쓰므로
         // orientation 회전으로 가로/세로가 바뀌어도 값은 같다.
         Kind::Image => {
-            if crate::heif::is_heic_path(path) {
+            // 확장자가 내용과 다른 파일도 `decode_file`과 같이 내용을 보고 고른다.
+            if crate::bmff::is_bmff(&read_prefix(path, 12).ok()?) {
                 return crate::heif::orig_long_edge(path);
             }
             image::ImageReader::open(path)
+                .ok()?
+                .with_guessed_format()
                 .ok()?
                 .into_dimensions()
                 .ok()
